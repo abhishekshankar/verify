@@ -60,14 +60,53 @@ class Ledger:
         self.db.execute("PRAGMA journal_mode=WAL"); self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(LEDGER_SQL)
 
+    def _begin_writer(self):
+        """Reserve the write lock before reading the chain head, unless a transaction is already active
+        (caller's transaction keeps its existing behavior). Returns True if we opened the transaction."""
+        if self.db.in_transaction: return False
+        self.db.execute("BEGIN IMMEDIATE")
+        return True
+
+    def _native_autocommit(self):
+        """True for Python 3.12+ connections opened with autocommit=True, where commit()/rollback() are no-ops."""
+        return getattr(self.db, "autocommit", None) is True
+
+    def _commit(self, own=True, savepoint=None):
+        """Legacy modes: commit the connection (including caller work). Native autocommit: COMMIT only a
+        transaction we own; a caller-owned transaction stays open and only our local savepoint is released."""
+        if self._native_autocommit():
+            if own:
+                if self.db.in_transaction: self.db.execute("COMMIT")
+            elif savepoint and self.db.in_transaction:
+                self.db.execute(f"RELEASE {savepoint}")
+        else:
+            self.db.commit()   # also ends any active savepoint, so a failed commit can still roll it back
+
+    def _rollback(self):
+        if self.db.in_transaction:
+            if self._native_autocommit(): self.db.execute("ROLLBACK")
+            else: self.db.rollback()
+
     def event(self, run_id, type_, payload, evidence=None):
+        """Append an event and commit the connection, including any pending caller work."""
+        own = self._begin_writer()
+        try:
+            seq = self._append(run_id, type_, payload, evidence)
+            self._commit(own)
+            return seq
+        except BaseException:
+            if own: self._rollback()
+            raise
+
+    def _append(self, run_id, type_, payload, evidence=None):
+        """Read head + insert; no commit. Caller must hold a write transaction."""
         prev = (self.db.execute("SELECT hash FROM event ORDER BY seq DESC LIMIT 1").fetchone() or [""])[0]
         row = dict(run_id=run_id, type=type_, at=now(), clock_source="system", payload_json=json.dumps(payload, sort_keys=True),
                    evidence_hash=hashlib.sha256(evidence.encode()).hexdigest() if evidence else None)
         h = hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest()
         cur = self.db.execute("INSERT INTO event(run_id,type,at,clock_source,payload_json,evidence_hash,prev_hash,hash) VALUES (?,?,?,?,?,?,?,?)",
                               (*row.values(), prev, h))
-        self.db.commit(); return cur.lastrowid
+        return cur.lastrowid
 
     EVENT_KEYS = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash"]
 
@@ -89,17 +128,61 @@ class Ledger:
             prev = h
         return True
 
+def _no_dup_pairs(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d: raise ValueError(f"duplicate JSON key {k!r}")
+        d[k] = v
+    return d
+
+def _bad_const(c): raise ValueError(f"non-standard JSON constant {c}")
+
+def _undo_savepoint(db, name):
+    """Best-effort ROLLBACK TO + RELEASE. If SQLite already rolled the transaction back (e.g. RAISE(ROLLBACK),
+    disk full), the savepoint is gone and cleanup errors must not mask the original exception."""
+    try:
+        db.execute(f"ROLLBACK TO {name}"); db.execute(f"RELEASE {name}")
+    except sqlite3.Error:
+        pass
+
 def verify_export(lines):
-    """Check an exported JSONL ledger offline. Returns (ok, events, head)."""
-    prev, n, head = "", 0, None
+    """Check an exported JSONL ledger offline. Returns (ok, events, head). Never raises on bad input.
+    Each line may be str, bytes or bytearray (bytes are decoded by json.loads; malformed bytes fail closed).
+
+    Fails closed on: JSON syntax errors, duplicate JSON keys, non-object lines, missing/extra/mistyped
+    fields, non-positive or non-strictly-increasing seq (gaps allowed; seq is SQLite-emitted metadata and
+    is not part of the hash), blank lines before the chain_head line, and anything but whitespace after it.
+    Trailing whitespace (including blank lines after the chain_head line) is permitted.
+
+    LIMITATION: this checks internal integrity only (hash links and the final head matching the last
+    event). It cannot authenticate who produced the export, nor prove it is complete (e.g. a truncated
+    tail or a wholly re-forged chain with a matching head). Those need independently trusted evidence,
+    such as a chain_head recorded out of band."""
+    prev, n, head, last_seq = "", 0, None, 0
     for line in lines:
-        e = json.loads(line)
-        if "chain_head" in e: head = e["chain_head"]; break
+        if not isinstance(line, (str, bytes, bytearray)): return False, n, None
+        if head is not None:
+            if line.strip(): return False, n, None
+            continue
+        try:
+            e = json.loads(line, object_pairs_hook=_no_dup_pairs, parse_constant=_bad_const)
+        except (ValueError, RecursionError):   # JSONDecodeError and UnicodeError are ValueErrors
+            return False, n, None
+        if not isinstance(e, dict): return False, n, None
+        if "chain_head" in e:
+            if set(e) != {"chain_head"} or not isinstance(e["chain_head"], str): return False, n, None
+            head = e["chain_head"]
+            continue
+        if set(e) != {"seq", "prev_hash", "hash", *Ledger.EVENT_KEYS}: return False, n, None
+        seq = e["seq"]
+        if not isinstance(seq, int) or isinstance(seq, bool) or seq <= last_seq: return False, n, None
+        if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "payload_json", "prev_hash", "hash")): return False, n, None
+        if e["evidence_hash"] is not None and not isinstance(e["evidence_hash"], str): return False, n, None
         row = {k: e[k] for k in Ledger.EVENT_KEYS}
         if e["prev_hash"] != prev or e["hash"] != hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest():
             return False, n, None
-        prev, n = e["hash"], n + 1
-    return head == prev, n, head
+        prev, n, last_seq = e["hash"], n + 1, seq
+    return head is not None and head == prev, n, head
 
 # ---------------- Verify ----------------
 def claim_fields(contract):
@@ -117,15 +200,38 @@ class BadClaim(ValueError): pass
 
 
 def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", independence="full"):
+    """Run one verification and return (run_id, verdict, level, reasons).
+
+    Contracts are immutable per (id, version). Re-registering the same body is a no-op; a different body
+    under an existing (id, version) raises BadClaim (a ValueError subclass, kept for compatibility) before
+    any run or event is written. Legacy rows whose stored body differs from the canonical json.dumps form
+    count as drift: publish the change under a NEW version. Stored contracts are never retroactively
+    corrected or rewritten."""
     missing = sorted(claim_fields(contract) - set(claim))
     if missing: raise BadClaim(f"claim is missing {', '.join(missing)} (needed by contract {contract['id']})")   # before any ledger write
     body = json.dumps(contract, sort_keys=True)
-    ledger.db.execute("INSERT OR IGNORE INTO contract VALUES (?,?,?,?,?,?)", (contract["id"], contract["version"], body,
-                      hashlib.sha256(body.encode()).hexdigest(), now(), contract["owner"]))
+    body_hash = hashlib.sha256(body.encode()).hexdigest()
+    # Contract registration, run insertion and the first event are ONE atomic unit (local DB steps only, no IO).
+    # Own transaction: rollback discards everything. Caller transaction: a savepoint limits the rollback so
+    # unrelated pending caller writes survive; on success the commit includes caller writes (existing behavior).
     run_id = uuid.uuid4().hex[:8]
-    ledger.db.execute("INSERT INTO run VALUES (?,?,?,?,?,?)", (run_id, contract["id"], contract["version"],
-                      contract["subject_ref"].format(**claim), actor, now()))
-    ledger.event(run_id, "action_claimed", claim)            # claim recorded, never used as evidence
+    own = ledger._begin_writer()
+    if not own: ledger.db.execute("SAVEPOINT verify_start")
+    try:
+        ledger.db.execute("INSERT OR IGNORE INTO contract VALUES (?,?,?,?,?,?)", (contract["id"], contract["version"], body,
+                          body_hash, now(), contract["owner"]))
+        registered = ledger.db.execute("SELECT body_json, body_hash FROM contract WHERE id=? AND version=?",
+                                       (contract["id"], contract["version"])).fetchone()
+        if registered is None or tuple(registered) != (body, body_hash):
+            raise BadClaim(f"contract {contract['id']} version {contract['version']} is already registered with a different body")
+        ledger.db.execute("INSERT INTO run VALUES (?,?,?,?,?,?)", (run_id, contract["id"], contract["version"],
+                          contract["subject_ref"].format(**claim), actor, now()))
+        ledger._append(run_id, "action_claimed", claim)       # claim recorded, never used as evidence
+        ledger._commit(own, None if own else "verify_start")   # savepoint stays active through the commit
+    except BaseException:
+        if own: ledger._rollback()
+        else: _undo_savepoint(ledger.db, "verify_start")
+        raise
     verdict, level, reasons = "not_observed", "L1", []
     wait = contract["settle_window_s"]
     for attempt in range(1, contract["max_attempts"] + 1):
@@ -142,9 +248,20 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
         ledger.event(run_id, "readback_observed", fields, evidence=raw)
         verdict, level, reasons = evaluate(contract, fields, claim)
         if verdict != "not_observed": break                    # retry only missing evidence
-    seq = ledger.event(run_id, "verdict_final", {"verdict": verdict, "reasons": reasons})
-    ledger.db.execute("INSERT INTO verdict VALUES (?,?,?,?,?,?)", (run_id, verdict, level, independence, json.dumps(reasons), seq))
-    ledger.db.commit()
+    # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.
+    # If a caller transaction is active at this point, a savepoint limits rollback on terminal failure.
+    own = ledger._begin_writer()
+    if not own: ledger.db.execute("SAVEPOINT verify_terminal")
+    try:
+        seq = ledger._append(run_id, "verdict_final", {"verdict": verdict, "reasons": reasons})
+        ledger.db.execute("INSERT INTO verdict VALUES (?,?,?,?,?,?)", (run_id, verdict, level, independence, json.dumps(reasons), seq))
+        ledger._commit(own, None if own else "verify_terminal")
+    except BaseException:
+        if own:
+            ledger._rollback()
+        else:
+            _undo_savepoint(ledger.db, "verify_terminal")
+        raise
     return run_id, verdict, level, reasons
 
 

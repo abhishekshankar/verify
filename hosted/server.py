@@ -34,9 +34,10 @@ def authenticate(store, headers):
     auth = headers.get("Authorization", "")
     return store.tenant_for_key(auth[7:]) if auth.startswith("Bearer ") and len(auth) > 7 else None
 
-# Constraint violations are the client's fault (duplicate run id, bad verdict value); anything else is
-# ours (database down, pool exhausted) and its text stays in the server log.
-_CONSTRAINT = {"IntegrityError", "UniqueViolation", "CheckViolation", "ForeignKeyViolation", "NotNullViolation"}
+# Constraint violations and values the database cannot store (a NUL byte, an invalid encoding) are
+# the client's fault: 400, so a client does not retry its own bad data. Anything else is ours
+# (database down, pool exhausted): 503, and its text stays in the server log.
+_CONSTRAINT = {"IntegrityError", "UniqueViolation", "CheckViolation", "ForeignKeyViolation", "NotNullViolation", "DataError"}
 
 def handle(store, method, path, query, headers, body, export_key, tenant=None):
     tenant = tenant or authenticate(store, headers)
@@ -54,7 +55,7 @@ def _route(store, tenant, method, path, query, body, export_key):
         except (Invalid, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e: return _json(400, {"error": f"invalid batch: {str(e)[:200]}"})
         except Exception as e:
             if type(e).__name__ in _CONSTRAINT or any(c.__name__ in _CONSTRAINT for c in type(e).__mro__):
-                return _json(400, {"error": "rejected: duplicate run id or a value outside the allowed set"})
+                return _json(400, {"error": "rejected: duplicate run id, or a value that is not allowed or cannot be stored"})
             raise
     if method != "GET": return _json(405, {"error": "method not allowed"})
     if m := re.fullmatch(r"/v1/runs/([\w.:-]+)", path):
@@ -76,11 +77,13 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
         def _go(self, method):
             try: n = int(self.headers.get("Content-Length") or 0)
             except ValueError: n = -1
+            unread = 0
             try:
                 # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
                 if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
                 elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
                 elif not (tenant := authenticate(store, self.headers)):   # before reading any body
+                    unread = n   # answered first, discarded after: unread bytes would turn the close into a reset
                     s, h, b = _json(401, {"error": "missing or invalid API key"})
                 else:
                     u = urlsplit(self.path)
@@ -92,6 +95,14 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
             self.send_response(s)
             for k, v in {**h, "Content-Length": str(len(b))}.items(): self.send_header(k, v)
             self.end_headers(); self.wfile.write(b)
+            if unread: self.wfile.flush(); self._discard(unread)
+        def _discard(self, n):   # bounded by MAX_BODY and the 30 s timeout; nothing is kept
+            try:
+                while n > 0:
+                    chunk = self.rfile.read(min(n, 65536))
+                    if not chunk: break
+                    n -= len(chunk)
+            except OSError: pass
         def do_GET(self): self._go("GET")
         def do_POST(self): self._go("POST")
         def log_message(self, *a): pass

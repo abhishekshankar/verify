@@ -52,6 +52,11 @@ class ServerErrors(unittest.TestCase):
             first = c.recv(200)   # no body sent: an answer here proves the server did not wait for one
         self.assertIn(b" 401 ", first)
 
+    def test_wrong_key_with_a_body_gets_a_clean_401(self):
+        """N6 (second review): refusing before reading left the body unread, so the client saw a reset, not 401."""
+        s, out = call(self.base, "POST", "/v1/events", b"x" * 3_000_000, key="wrong")
+        self.assertEqual(s, 401, out)
+
 @unittest.skipUnless(PG, "set VERIFY_TEST_PG_DSN")
 class Reconnect(unittest.TestCase):
     def test_single_connection_store_recovers_after_the_server_drops_it(self):
@@ -71,5 +76,34 @@ class Reconnect(unittest.TestCase):
         st.append("acme", [ev("r", "a", {}, "")])   # a transaction works too, and the lock was released
         self.assertEqual(st.head("acme")[0], 1)
         st.close()
+
+    def test_rollback_after_a_failed_commit_leaves_other_transactions_alone(self):
+        """N2 (second review): after COMMIT failed, the caller's ROLLBACK ran on whatever connection the store
+        held by then, another thread's open transaction, and released a lock it did not own."""
+        import psycopg
+        from hosted.test_hosted import Store as PgStore
+        from hosted.store import PostgresStore
+        PgStore(None).close(); st = PostgresStore(PG, pool_size=1)
+        st.begin()
+        with psycopg.connect(PG, autocommit=True) as k: k.execute("select pg_terminate_backend(%s)", (st._db.info.backend_pid,))
+        with self.assertRaises(psycopg.OperationalError): st.commit()
+        started, release = threading.Event(), threading.Event()
+        def other():
+            st.begin(); st.q("INSERT INTO tenant VALUES (?,?,?)", ("beta", "h" * 64, "2026")); started.set(); release.wait(5); st.commit()
+        t = threading.Thread(target=other); t.start(); self.assertTrue(started.wait(5))
+        st.rollback()   # the stray rollback from the failed commit's except clause: must do nothing
+        release.set(); t.join(5)
+        self.assertEqual(st.q("SELECT id FROM tenant WHERE id = 'beta'").fetchone()[0], "beta")
+        st.close()
+
+    def test_value_the_database_cannot_store_is_400(self):
+        """N5 (second review): a NUL byte in a text field raised DataError, which became a 503 the client retried."""
+        from hosted.test_hosted import Store as PgStore
+        st = PgStore(None); st.add_tenant("acme", "key-acme"); srv, base = serve(st)
+        try:
+            e = ev("r\u0000x", "a", {}, "")
+            s, out = call(base, "POST", "/v1/events", json.dumps({"events": [e]}).encode())
+            self.assertEqual(s, 400, out)
+        finally: srv.shutdown(); srv.server_close(); st.close()
 
 if __name__ == "__main__": unittest.main()

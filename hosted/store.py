@@ -215,6 +215,7 @@ class PostgresStore(Store):
         self.lock = threading.RLock()   # without a pool, also held by q() so no thread reads inside another's transaction
         self._connect = lambda: psycopg.connect(dsn, autocommit=True)
         self._in_tx = False
+        self._owner = None   # single-connection mode: thread whose transaction is open
         self._db = None if self.pool else self._connect()
         enc = self.q("SHOW server_encoding").fetchone()[0]
         if enc.upper() not in ("UTF8", "UTF-8"):   # SQL_ASCII makes psycopg return bytes and breaks tenant matching
@@ -245,20 +246,28 @@ class PostgresStore(Store):
             self.lock.acquire()
             try: self._fresh().execute("BEGIN")
             except BaseException: self.lock.release(); raise
-            self._in_tx = True
+            self._in_tx, self._owner = True, threading.get_ident()
             return
         c = self.db
         try: c.execute("BEGIN")
         except BaseException: self.local.conn = None; self.pool.putconn(c); raise   # the pool discards a broken one
 
     def _end(self, sql):
-        c = self.db if self.pool else self._db
+        # Callers do `try: ...; commit() except: rollback(); raise`. When COMMIT itself fails the
+        # transaction is already over, so that ROLLBACK must be a no-op: in single-connection mode
+        # the connection (and lock) may by then belong to another thread's open transaction.
+        if self.pool:
+            c = getattr(self.local, "conn", None)
+            if c is None: return
+        else:
+            if not self._in_tx or self._owner != threading.get_ident(): return
+            c = self._db
         try: c.execute(sql)
         except Exception:
             if sql == "COMMIT" or not c.closed: raise   # ROLLBACK on a dropped connection: nothing left to undo
         finally:
             if self.pool: self.local.conn = None; self.pool.putconn(c)
-            else: self._in_tx = False; self.lock.release()
+            else: self._in_tx, self._owner = False, None; self.lock.release()
     def commit(self): self._end("COMMIT")
     def rollback(self): self._end("ROLLBACK")
     def lock_tenant(self, tenant): self.q("SELECT 1 FROM tenant WHERE id=? FOR UPDATE", (tenant,))

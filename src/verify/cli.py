@@ -98,7 +98,7 @@ def main(argv=None):
         if out is not sys.stdout: out.close(); print(f"chain head {head}")
         return 0
     if a[:2] == ["ledger", "verify"] and len(a) == 3:
-        with open(a[2]) as f: ok, n, head = verify_export(f)
+        with open(a[2], "rb") as f: ok, n, head = verify_export(f)
         print(f"{n} events, chain {'intact' if ok else 'BROKEN'}" + (f", head {head}" if ok else ""))
         return 0 if ok else 1
     if a[:1] == ["check"] and len(a) in (3, 5) and (len(a) == 3 or a[3] == "--ledger"):

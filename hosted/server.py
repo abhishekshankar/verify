@@ -30,9 +30,16 @@ def export(store, tenant, key):
     return 200, {"Content-Type": "application/x-ndjson", "X-Signature": "hmac-sha256=" + sign(key, body),
                  "X-Chain-Head": head}, body
 
-def handle(store, method, path, query, headers, body, export_key):
+def authenticate(store, headers):
     auth = headers.get("Authorization", "")
-    tenant = store.tenant_for_key(auth[7:]) if auth.startswith("Bearer ") and len(auth) > 7 else None
+    return store.tenant_for_key(auth[7:]) if auth.startswith("Bearer ") and len(auth) > 7 else None
+
+# Constraint violations are the client's fault (duplicate run id, bad verdict value); anything else is
+# ours (database down, pool exhausted) and its text stays in the server log.
+_CONSTRAINT = {"IntegrityError", "UniqueViolation", "CheckViolation", "ForeignKeyViolation", "NotNullViolation"}
+
+def handle(store, method, path, query, headers, body, export_key, tenant=None):
+    tenant = tenant or authenticate(store, headers)
     if not tenant: return _json(401, {"error": "missing or invalid API key"})
     res = _route(store, tenant, method, path, query, body, export_key)
     store.log_access(tenant, method, path, res[0])
@@ -44,9 +51,11 @@ def _route(store, tenant, method, path, query, body, export_key):
             req = json.loads(body or b"{}")
             return _json(201, store.append(tenant, req.get("events", []), req.get("runs", []), req.get("verdicts", [])))
         except Conflict as e: return _json(409, {"error": str(e), "head": store.head(tenant)[1]})
-        except (Invalid, ValueError, KeyError, TypeError, AttributeError) as e: return _json(400, {"error": f"invalid batch: {e}"})
-        except Exception as e:   # constraint violations (duplicate run, bad verdict enum)
-            return _json(400, {"error": f"rejected: {type(e).__name__}: {e}"})
+        except (Invalid, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e: return _json(400, {"error": f"invalid batch: {str(e)[:200]}"})
+        except Exception as e:
+            if type(e).__name__ in _CONSTRAINT or any(c.__name__ in _CONSTRAINT for c in type(e).__mro__):
+                return _json(400, {"error": "rejected: duplicate run id or a value outside the allowed set"})
+            raise
     if method != "GET": return _json(405, {"error": "method not allowed"})
     if m := re.fullmatch(r"/v1/runs/([\w.:-]+)", path):
         r = store.run(tenant, m[1])
@@ -62,15 +71,24 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
     if not key: raise RuntimeError("VERIFY_EXPORT_KEY must be set")
 
     class H(BaseHTTPRequestHandler):
+        timeout = 30   # a client that stops sending mid-request frees its thread after 30 s
+
         def _go(self, method):
             try: n = int(self.headers.get("Content-Length") or 0)
             except ValueError: n = -1
-            # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
-            if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
-            elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
-            else:
-                u = urlsplit(self.path)
-                s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, self.rfile.read(n), key)
+            try:
+                # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
+                if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
+                elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
+                elif not (tenant := authenticate(store, self.headers)):   # before reading any body
+                    s, h, b = _json(401, {"error": "missing or invalid API key"})
+                else:
+                    u = urlsplit(self.path)
+                    s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, self.rfile.read(n), key, tenant)
+            except Exception as e:   # never send internals to the client; the journal keeps them
+                print(f"verify: {method} {urlsplit(self.path).path} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                s, h, b = _json(503, {"error": "temporarily unavailable"})
+                self.close_connection = True
             self.send_response(s)
             for k, v in {**h, "Content-Length": str(len(b))}.items(): self.send_header(k, v)
             self.end_headers(); self.wfile.write(b)

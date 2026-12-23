@@ -207,11 +207,15 @@ class PostgresStore(Store):
         try: from psycopg_pool import ConnectionPool
         except ImportError: ConnectionPool = None
         size = pool_size if pool_size is not None else int(os.environ.get("VERIFY_DB_POOL", "10"))
-        self.pool = ConnectionPool(dsn, min_size=1, max_size=size, kwargs={"autocommit": True}, open=True) \
+        # check: a connection the server dropped (restart, failover) is replaced before it is handed out.
+        check = {"check": ConnectionPool.check_connection} if ConnectionPool and hasattr(ConnectionPool, "check_connection") else {}
+        self.pool = ConnectionPool(dsn, min_size=1, max_size=size, kwargs={"autocommit": True}, open=True, **check) \
             if ConnectionPool and size > 1 else None
         self.local = threading.local()
         self.lock = threading.RLock()   # without a pool, also held by q() so no thread reads inside another's transaction
-        self._db = None if self.pool else psycopg.connect(dsn, autocommit=True)
+        self._connect = lambda: psycopg.connect(dsn, autocommit=True)
+        self._in_tx = False
+        self._db = None if self.pool else self._connect()
         enc = self.q("SHOW server_encoding").fetchone()[0]
         if enc.upper() not in ("UTF8", "UTF-8"):   # SQL_ASCII makes psycopg return bytes and breaks tenant matching
             raise RuntimeError(f"database encoding is {enc}; create it with ENCODING 'UTF8'")
@@ -229,15 +233,32 @@ class PostgresStore(Store):
         if self.pool and getattr(self.local, "conn", None) is None:
             with self.pool.connection() as c: return _Rows(c.execute(sql, args))
         if self.pool: return _Rows(self.db.execute(sql, args))
-        with self.lock: return _Rows(self.db.execute(sql, args))
+        with self.lock: return _Rows((self._db if self._in_tx else self._fresh()).execute(sql, args))
+
+    def _fresh(self):
+        """Single-connection mode: reconnect if the server dropped the connection. Never inside a transaction."""
+        if self._db is None or self._db.closed: self._db = self._connect()
+        return self._db
 
     def begin(self):
-        if not self.pool: self.lock.acquire()
-        self.db.execute("BEGIN")
+        if not self.pool:
+            self.lock.acquire()
+            try: self._fresh().execute("BEGIN")
+            except BaseException: self.lock.release(); raise
+            self._in_tx = True
+            return
+        c = self.db
+        try: c.execute("BEGIN")
+        except BaseException: self.local.conn = None; self.pool.putconn(c); raise   # the pool discards a broken one
+
     def _end(self, sql):
-        self.db.execute(sql)
-        if self.pool: self.pool.putconn(self.local.conn); self.local.conn = None
-        else: self.lock.release()
+        c = self.db if self.pool else self._db
+        try: c.execute(sql)
+        except Exception:
+            if sql == "COMMIT" or not c.closed: raise   # ROLLBACK on a dropped connection: nothing left to undo
+        finally:
+            if self.pool: self.local.conn = None; self.pool.putconn(c)
+            else: self._in_tx = False; self.lock.release()
     def commit(self): self._end("COMMIT")
     def rollback(self): self._end("ROLLBACK")
     def lock_tenant(self, tenant): self.q("SELECT 1 FROM tenant WHERE id=? FOR UPDATE", (tenant,))

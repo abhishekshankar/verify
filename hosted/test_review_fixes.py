@@ -1,0 +1,75 @@
+"""Regression tests for the independent review of 2026-12-23 (ledger findings m5, m6, m7).
+Run from verify/:  PYTHONPATH=src:. python3 -m pytest -q hosted/test_review_fixes.py
+The reconnect test needs VERIFY_TEST_PG_DSN (a throwaway UTF8 database; its public schema is wiped)."""
+import json, os, socket, tempfile, threading, unittest, urllib.error, urllib.request
+from hosted.store import Store
+from hosted.server import make_server
+from hosted.test_hosted import ev
+
+PG = os.environ.get("VERIFY_TEST_PG_DSN")
+KEY = "test-export-key"
+
+def serve(st):
+    srv = make_server(st, 0, export_key=KEY)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+def call(base, method, path, body=None, key="key-acme"):
+    req = urllib.request.Request(base + path, data=body, method=method, headers={"Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r: return r.status, r.read()
+    except urllib.error.HTTPError as e: return e.code, e.read()
+
+class ServerErrors(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.st = Store(os.path.join(self.dir.name, "t.db")); self.st.add_tenant("acme", "key-acme")
+        self.srv, self.base = serve(self.st)
+    def tearDown(self): self.srv.shutdown(); self.srv.server_close(); self.dir.cleanup()
+
+    def test_constraint_violation_text_is_not_echoed(self):
+        """m6: a duplicate run returned the database's own message, with constraint name and key values."""
+        run = {"run_id": "r1", "contract_id": "c", "contract_version": "1", "subject_ref": "s", "actor": "a", "started_at": "2026-01-01T00:00:00+00:00"}
+        self.assertEqual(call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "a", {}, "")], "runs": [run]}).encode())[0], 201)
+        head = self.st.head("acme")[1]
+        s, out = call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "b", {}, head)], "runs": [run]}).encode())
+        self.assertEqual(s, 400, out)
+        for leak in (b"UNIQUE", b"Unique", b"DETAIL", b"Key (", b"run_pkey", b"IntegrityError", b"acme"): self.assertNotIn(leak, out)
+
+    def test_internal_failure_is_503_without_detail(self):
+        """m6: database and pool errors became 400 responses carrying their internal text."""
+        def boom(*a, **k): raise RuntimeError("connection to 10.0.0.5 failed: password authentication failed")
+        self.st.verdicts = boom
+        s, out = call(self.base, "GET", "/v1/verdicts")
+        self.assertEqual(s, 503)
+        self.assertNotIn(b"10.0.0.5", out); self.assertNotIn(b"password", out)
+
+    def test_unauthenticated_request_is_refused_before_its_body_is_read(self):
+        """m7: the server read up to 5 MB from an unauthenticated client before checking its key."""
+        port = self.srv.server_address[1]
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as c:
+            c.sendall(b"POST /v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nContent-Length: 4000000\r\n\r\n")
+            first = c.recv(200)   # no body sent: an answer here proves the server did not wait for one
+        self.assertIn(b" 401 ", first)
+
+@unittest.skipUnless(PG, "set VERIFY_TEST_PG_DSN")
+class Reconnect(unittest.TestCase):
+    def test_single_connection_store_recovers_after_the_server_drops_it(self):
+        """m5: after a PostgreSQL restart the single-connection store failed every request until restarted."""
+        import psycopg
+        from hosted.test_hosted import Store as PgStore   # fresh schema
+        st = PgStore(None)
+        from hosted.store import PostgresStore
+        st.close(); st = PostgresStore(PG, pool_size=1)
+        st.add_tenant("acme", "key-acme")
+        self.assertEqual(st.tenant_for_key("key-acme"), "acme")
+        with psycopg.connect(PG, autocommit=True) as c:
+            c.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()")
+        try: st.tenant_for_key("key-acme")   # the first use may still hit the dropped connection
+        except psycopg.OperationalError: pass
+        self.assertEqual(st.tenant_for_key("key-acme"), "acme")
+        st.append("acme", [ev("r", "a", {}, "")])   # a transaction works too, and the lock was released
+        self.assertEqual(st.head("acme")[0], 1)
+        st.close()
+
+if __name__ == "__main__": unittest.main()

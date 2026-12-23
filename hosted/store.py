@@ -113,8 +113,9 @@ class Store:
             seq, head = self.head(tenant)
             by_run = {}
             for e in events:
-                if not isinstance(e, dict) or not all(isinstance(e.get(k), str) for k in ROW_KEYS[:5]):
-                    raise Invalid("event needs string run_id,type,at,clock_source,payload_json")
+                if not isinstance(e, dict) or not all(isinstance(e.get(k), str) for k in ROW_KEYS[:5]) \
+                        or not isinstance(e.get("evidence_hash"), (str, type(None))):   # stored as text: 5 would hash as "5"
+                    raise Invalid("event needs string run_id,type,at,clock_source,payload_json; evidence_hash string or null")
                 if e.get("prev_hash", "") != head:
                     raise Conflict(f"prev_hash {e.get('prev_hash')!r} != head {head!r}")
                 h = chain_hash(head, e)
@@ -209,7 +210,7 @@ class PostgresStore(Store):
         self.pool = ConnectionPool(dsn, min_size=1, max_size=size, kwargs={"autocommit": True}, open=True) \
             if ConnectionPool and size > 1 else None
         self.local = threading.local()
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()   # without a pool, also held by q() so no thread reads inside another's transaction
         self._db = None if self.pool else psycopg.connect(dsn, autocommit=True)
         enc = self.q("SHOW server_encoding").fetchone()[0]
         if enc.upper() not in ("UTF8", "UTF-8"):   # SQL_ASCII makes psycopg return bytes and breaks tenant matching
@@ -227,7 +228,8 @@ class PostgresStore(Store):
         sql = sql.replace("?", self.ph)
         if self.pool and getattr(self.local, "conn", None) is None:
             with self.pool.connection() as c: return _Rows(c.execute(sql, args))
-        return _Rows(self.db.execute(sql, args))
+        if self.pool: return _Rows(self.db.execute(sql, args))
+        with self.lock: return _Rows(self.db.execute(sql, args))
 
     def begin(self):
         if not self.pool: self.lock.acquire()

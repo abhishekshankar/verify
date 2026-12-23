@@ -22,11 +22,13 @@ def _json(status, obj): return status, {"Content-Type": "application/json"}, jso
 def sign(key, body): return hmac.new(key.encode(), body, hashlib.sha256).hexdigest()
 
 def export(store, tenant, key):
-    lines = [json.dumps(e, sort_keys=True) for e in store.events(tenant)]
-    lines.append(json.dumps({"chain_head": store.head(tenant)[1], "tenant": tenant}, sort_keys=True))
+    events = store.events(tenant)
+    head = events[-1]["hash"] if events else ""   # from the same read, so a concurrent append cannot split them
+    lines = [json.dumps(e, sort_keys=True) for e in events]
+    lines.append(json.dumps({"chain_head": head, "tenant": tenant}, sort_keys=True))
     body = ("\n".join(lines) + "\n").encode()
     return 200, {"Content-Type": "application/x-ndjson", "X-Signature": "hmac-sha256=" + sign(key, body),
-                 "X-Chain-Head": store.head(tenant)[1]}, body
+                 "X-Chain-Head": head}, body
 
 def handle(store, method, path, query, headers, body, export_key):
     auth = headers.get("Authorization", "")
@@ -61,8 +63,11 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
 
     class H(BaseHTTPRequestHandler):
         def _go(self, method):
-            n = int(self.headers.get("Content-Length") or 0)
-            if n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
+            try: n = int(self.headers.get("Content-Length") or 0)
+            except ValueError: n = -1
+            # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
+            if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
+            elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
             else:
                 u = urlsplit(self.path)
                 s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, self.rfile.read(n), key)

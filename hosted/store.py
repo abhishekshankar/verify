@@ -52,6 +52,9 @@ class _Rows:
     def __iter__(self): return iter(self.rows)
 
 
+RUN_COLS = ("run_id", "contract_id", "contract_version", "subject_ref", "actor", "started_at")
+VERDICT_COLS = ("run_id", "verdict", "level_reached", "independence", "reasons_json")
+
 class Store:
     """SQLite driver. Postgres subclass only changes connect/placeholder/locking."""
     ph = "?"
@@ -141,9 +144,12 @@ class Store:
                 self.q("INSERT INTO event_payload VALUES (?,?,?)", (tenant, seq, e["payload_json"]))
                 if e["type"] == "verdict_final": by_run[e["run_id"]] = (seq, e["at"])
                 head = h
-            for row in (*runs, *verdicts):   # objects or lists in a field are the client's error, not a 503
-                if not isinstance(row, dict) or any(isinstance(x, (dict, list)) for x in row.values()):
-                    raise Invalid("runs and verdicts must be objects of plain values")
+            # Bad shapes in stored fields are the client's error (400), not a database failure (503).
+            for cols, rows in ((RUN_COLS, runs), (VERDICT_COLS, verdicts)):
+                for row in rows:
+                    if not isinstance(row, dict) or not isinstance(row.get("run_id"), str) \
+                            or any(isinstance(row.get(c), (dict, list)) for c in cols):
+                        raise Invalid("runs and verdicts must be objects with a string run_id and plain values")
             for r in runs:
                 self.q("INSERT INTO run VALUES (?,?,?,?,?,?,?)", (tenant, r["run_id"], r["contract_id"], r["contract_version"],
                        r["subject_ref"], r["actor"], r["started_at"]))

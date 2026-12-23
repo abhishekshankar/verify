@@ -83,6 +83,15 @@ class ServerErrors(unittest.TestCase):
         s, out = call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "a", {}, "")], "runs": [run]}).encode())
         self.assertEqual(s, 400, out)
 
+    def test_non_string_run_id_is_400_and_extra_fields_are_ignored(self):
+        """Fourth review: a numeric run_id hit the database as a type error (503); extra nested fields must stay ignored."""
+        run = {"run_id": 1, "contract_id": "c", "contract_version": "1", "subject_ref": "s", "actor": "a", "started_at": "2026"}
+        s, out = call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "a", {}, "")], "runs": [run]}).encode())
+        self.assertEqual(s, 400, out)
+        run = dict(run, run_id="r1", tags=["x"], meta={"k": 1})
+        s, out = call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "a", {}, "")], "runs": [run]}).encode())
+        self.assertEqual(s, 201, out)
+
     def test_sqlite_failed_commit_releases_the_lock_once(self):
         """Third review: if SQLite's COMMIT failed, the caller's ROLLBACK raised and the lock was never released."""
         st = Store(os.path.join(self.dir.name, "c.db")); real = st.q

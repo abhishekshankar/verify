@@ -193,6 +193,7 @@ class TestVerifyExport(unittest.TestCase):
         self.bad([])
         self.bad(L[:-1] + ['{"chain_head": 5}\n'])
         self.bad(L[:-1] + ['{"chain_head": "x", "extra": 1}\n'])
+        self.bad(L[:-1] + ['{"chain_head": "x", "tenant": 5}\n'])
         self.bad(L[:-1] + ['{"chain_head": NaN}\n'])
         self.bad([b"{}"])
 
@@ -218,6 +219,14 @@ class TestVerifyExport(unittest.TestCase):
         # Documented limitation: a truncated tail with a matching re-written head is internally consistent.
         head = json.loads(self.lines[1])["hash"]
         self.assertTrue(verify_export(self.lines[:2] + [json.dumps({"chain_head": head}) + "\n"])[0])
+        # The hosted ledger's export carries the tenant id on the head line.
+        self.assertTrue(verify_export(self.lines[:2] + [json.dumps({"chain_head": head, "tenant": "acme"}) + "\n"])[0])
+        # Hosted export rows carry payload_sha256 and tombstoned_at; other extra keys stay forbidden.
+        rows = [json.loads(x) for x in self.lines[:2]]
+        hosted = [json.dumps({**r, "payload_sha256": None, "tombstoned_at": None}) + "\n" for r in rows]
+        self.assertTrue(verify_export(hosted + [json.dumps({"chain_head": head, "tenant": "acme"}) + "\n"])[0])
+        self.assertFalse(verify_export([json.dumps({**rows[0], "tombstoned_at": 5}) + "\n"] + hosted[1:] + [json.dumps({"chain_head": head}) + "\n"])[0])
+        self.assertFalse(verify_export([json.dumps({**rows[0], "extra": "x"}) + "\n"] + hosted[1:] + [json.dumps({"chain_head": head}) + "\n"])[0])
 
 
 class TestAtomicRegistration(unittest.TestCase):

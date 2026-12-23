@@ -145,6 +145,8 @@ def _undo_savepoint(db, name):
     except sqlite3.Error:
         pass
 
+HOSTED_EXPORT_KEYS = frozenset({"payload_sha256", "tombstoned_at"})
+
 def verify_export(lines):
     """Check an exported JSONL ledger offline. Returns (ok, events, head). Never raises on bad input.
     Each line may be str, bytes or bytearray (bytes are decoded by json.loads; malformed bytes fail closed).
@@ -170,10 +172,15 @@ def verify_export(lines):
             return False, n, None
         if not isinstance(e, dict): return False, n, None
         if "chain_head" in e:
-            if set(e) != {"chain_head"} or not isinstance(e["chain_head"], str): return False, n, None
+            # The hosted ledger adds the exporting tenant's id; nothing else may ride along.
+            if set(e) - {"tenant"} != {"chain_head"} or not isinstance(e["chain_head"], str) \
+                    or not isinstance(e.get("tenant", ""), str): return False, n, None
             head = e["chain_head"]
             continue
-        if set(e) != {"seq", "prev_hash", "hash", *Ledger.EVENT_KEYS}: return False, n, None
+        # Hosted ledger exports add payload_sha256 and tombstoned_at (string or null); nothing else is allowed.
+        keys, base = set(e), {"seq", "prev_hash", "hash", *Ledger.EVENT_KEYS}
+        if not base <= keys <= base | HOSTED_EXPORT_KEYS: return False, n, None
+        if any(e.get(k) is not None and not isinstance(e[k], str) for k in HOSTED_EXPORT_KEYS): return False, n, None
         seq = e["seq"]
         if not isinstance(seq, int) or isinstance(seq, bool) or seq <= last_seq: return False, n, None
         if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "payload_json", "prev_hash", "hash")): return False, n, None

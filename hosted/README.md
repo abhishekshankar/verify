@@ -1,7 +1,12 @@
 # Verify hosted ledger v0
 
 Multi-tenant, append-only, hash-chained evidence ledger (docs 03 and 07 in `04-preproduction/`).
-Stdlib-only server; Postgres driver loads only if `psycopg` is installed. **Nothing here is deployed.**
+Stdlib-only server; Postgres driver loads only if `psycopg` is installed.
+
+**Deployed** at `https://ledger.optimise.work`: one EC2 instance in us-west-2 (Ubuntu 24.04, PostgreSQL 16 on the
+same host, Caddy for TLS, pgBackRest backups to S3), built and run as described in `lightsail/README.md` and
+`lightsail/POST_CUTOVER.md`. Operations (release, monitoring, recovery) are documented in the private site repository.
+The "Deploying to AWS us-east-2" section below is the original plan (RDS/ECS) and is **not** what runs.
 
 | File | What |
 |---|---|
@@ -31,7 +36,7 @@ as the `verify_retention` DB role. The app role cannot delete anything.
 - `VERIFY_EXPORT_KEY`: HMAC key (required). Store in AWS Secrets Manager.
 - `VERIFY_DATABASE_URL`: `postgres://...` for RDS, otherwise a SQLite path (default `hosted.db`).
 
-## Deploying to AWS us-east-2 (instructions only)
+## Deploying to AWS us-east-2 (original plan, not used)
 Option A, ECS Fargate (recommended):
 1. RDS Postgres 16 in us-east-2, private subnets, encryption at rest (KMS), automated backups, Multi-AZ when paid tiers start.
 2. As the master user: create roles `verify_app` and `verify_retention`, then `psql -f hosted/schema.postgres.sql`.

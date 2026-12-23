@@ -1,7 +1,7 @@
 """Regression tests for the independent review of 2026-12-23 (ledger findings m5, m6, m7).
 Run from verify/:  PYTHONPATH=src:. python3 -m pytest -q hosted/test_review_fixes.py
 The reconnect test needs VERIFY_TEST_PG_DSN (a throwaway UTF8 database; its public schema is wiped)."""
-import json, os, socket, tempfile, threading, unittest, urllib.error, urllib.request
+import json, os, socket, sqlite3, tempfile, threading, unittest, urllib.error, urllib.request
 from hosted.store import Store
 from hosted.server import make_server
 from hosted.test_hosted import ev
@@ -56,6 +56,46 @@ class ServerErrors(unittest.TestCase):
         """N6 (second review): refusing before reading left the body unread, so the client saw a reset, not 401."""
         s, out = call(self.base, "POST", "/v1/events", b"x" * 3_000_000, key="wrong")
         self.assertEqual(s, 401, out)
+
+    def test_a_slow_unauthenticated_sender_is_cut_off(self):
+        """Third review: the post-401 discard had only a per-read timeout, so one byte every 29 s held a thread for hours."""
+        import time, hosted.server as srvmod
+        old = srvmod.DRAIN_SECONDS; srvmod.DRAIN_SECONDS = 1
+        try:
+            with socket.create_connection(("127.0.0.1", self.srv.server_address[1]), timeout=5) as c:
+                c.sendall(b"POST /v1/events HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong\r\nContent-Length: 100000\r\n\r\n")
+                self.assertIn(b" 401 ", c.recv(200))
+                t0, closed = time.monotonic(), False
+                while time.monotonic() - t0 < 4:
+                    try: c.sendall(b"x"); time.sleep(0.3)
+                    except OSError: closed = True; break
+                    c.settimeout(0.01)
+                    try:
+                        if c.recv(100) == b"": closed = True; break
+                    except socket.timeout: pass
+                    except OSError: closed = True; break
+                self.assertTrue(closed, "server still reading a trickled body after 4 s")
+        finally: srvmod.DRAIN_SECONDS = old
+
+    def test_objects_inside_runs_are_400(self):
+        """Third review: a JSON object in a run field raised ProgrammingError, which became a 503."""
+        run = {"run_id": "r1", "contract_id": {"a": 1}, "contract_version": "1", "subject_ref": "s", "actor": "a", "started_at": "2026"}
+        s, out = call(self.base, "POST", "/v1/events", json.dumps({"events": [ev("r1", "a", {}, "")], "runs": [run]}).encode())
+        self.assertEqual(s, 400, out)
+
+    def test_sqlite_failed_commit_releases_the_lock_once(self):
+        """Third review: if SQLite's COMMIT failed, the caller's ROLLBACK raised and the lock was never released."""
+        st = Store(os.path.join(self.dir.name, "c.db")); real = st.q
+        def q(sql, args=()):
+            if sql == "COMMIT": real("ROLLBACK"); raise sqlite3.OperationalError("disk I/O error")   # SQLite already rolled back
+            return real(sql, args)
+        st.q = q
+        with self.assertRaises(sqlite3.OperationalError): st.add_tenant("x", "k")
+        st.q = real
+        done = threading.Event()
+        threading.Thread(target=lambda: (st.add_tenant("y", "k2"), done.set()), daemon=True).start()
+        self.assertTrue(done.wait(3), "lock still held")
+        self.assertIsNone(st.tenant_for_key("k")); self.assertEqual(st.tenant_for_key("k2"), "y")
 
 @unittest.skipUnless(PG, "set VERIFY_TEST_PG_DSN")
 class Reconnect(unittest.TestCase):

@@ -9,13 +9,16 @@ Admin:  python -m hosted.server add-tenant <id>       (prints a new API key once
         python -m hosted.server purge <id> <days>
         python -m hosted.server serve [port]
 """
-import hashlib, hmac, json, os, secrets, sys, re
+import hashlib, hmac, json, os, secrets, sys, re, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 from .store import Conflict, Invalid, open_store
 from .config import secret
 
 MAX_BODY = 5 * 1024 * 1024
+# After answering a request whose body we will not use, read at most this much of it, for at most this long,
+# so the close is clean for an honest client; a slow or huge sender is simply cut off.
+DRAIN_MAX, DRAIN_SECONDS = MAX_BODY, 5
 
 def _json(status, obj): return status, {"Content-Type": "application/json"}, json.dumps(obj).encode()
 
@@ -77,17 +80,17 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
         def _go(self, method):
             try: n = int(self.headers.get("Content-Length") or 0)
             except ValueError: n = -1
-            unread = 0
+            consumed = False
             try:
                 # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
                 if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
                 elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
                 elif not (tenant := authenticate(store, self.headers)):   # before reading any body
-                    unread = n   # answered first, discarded after: unread bytes would turn the close into a reset
                     s, h, b = _json(401, {"error": "missing or invalid API key"})
                 else:
                     u = urlsplit(self.path)
-                    s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, self.rfile.read(n), key, tenant)
+                    body = self.rfile.read(n); consumed = True
+                    s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, body, key, tenant)
             except Exception as e:   # never send internals to the client; the journal keeps them
                 print(f"verify: {method} {urlsplit(self.path).path} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 s, h, b = _json(503, {"error": "temporarily unavailable"})
@@ -95,14 +98,22 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
             self.send_response(s)
             for k, v in {**h, "Content-Length": str(len(b))}.items(): self.send_header(k, v)
             self.end_headers(); self.wfile.write(b)
-            if unread: self.wfile.flush(); self._discard(unread)
-        def _discard(self, n):   # bounded by MAX_BODY and the 30 s timeout; nothing is kept
+            # Answered without reading the body (bad key, or a failure before the read): drain a small one so the
+            # client gets this response instead of a reset. Never more than DRAIN_MAX bytes or DRAIN_SECONDS.
+            if not consumed and 0 < n <= DRAIN_MAX and "Transfer-Encoding" not in self.headers:
+                self.wfile.flush(); self._discard(n)
+        def _discard(self, n):   # nothing is kept; a total deadline, not a per-read one
+            deadline = time.monotonic() + DRAIN_SECONDS
             try:
                 while n > 0:
-                    chunk = self.rfile.read(min(n, 65536))
+                    left = deadline - time.monotonic()
+                    if left <= 0: break
+                    self.connection.settimeout(left)
+                    chunk = self.rfile.read1(min(n, 65536))
                     if not chunk: break
                     n -= len(chunk)
             except OSError: pass
+            self.close_connection = True
         def do_GET(self): self._go("GET")
         def do_POST(self): self._go("POST")
         def log_message(self, *a): pass

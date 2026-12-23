@@ -68,9 +68,24 @@ class Store:
             cur = self.db.cursor(); cur.execute(sql.replace("?", self.ph), args)
             return _Rows(cur)
     def close(self): self.db.close()
-    def begin(self): self.lock.acquire(); self.q("BEGIN IMMEDIATE")
-    def commit(self): self.q("COMMIT"); self.lock.release()
-    def rollback(self): self.q("ROLLBACK"); self.lock.release()
+    def begin(self):
+        self.lock.acquire()
+        try: self.q("BEGIN IMMEDIATE")
+        except BaseException: self.lock.release(); raise
+        self._tx_owner = threading.get_ident()
+    def _end_sqlite(self, sql):
+        # Same contract as PostgresStore._end: after a failed COMMIT the transaction is over (rolled back here if
+        # SQLite left it open), so the caller's rollback() is a no-op and the lock is released exactly once.
+        if getattr(self, "_tx_owner", None) != threading.get_ident(): return
+        try: self.q(sql)
+        except Exception:
+            if sql == "COMMIT":
+                try: self.q("ROLLBACK")
+                except Exception: pass
+                raise
+        finally: self._tx_owner = None; self.lock.release()
+    def commit(self): self._end_sqlite("COMMIT")
+    def rollback(self): self._end_sqlite("ROLLBACK")
     def lock_tenant(self, tenant): pass
 
     # -- tenants --
@@ -126,6 +141,9 @@ class Store:
                 self.q("INSERT INTO event_payload VALUES (?,?,?)", (tenant, seq, e["payload_json"]))
                 if e["type"] == "verdict_final": by_run[e["run_id"]] = (seq, e["at"])
                 head = h
+            for row in (*runs, *verdicts):   # objects or lists in a field are the client's error, not a 503
+                if not isinstance(row, dict) or any(isinstance(x, (dict, list)) for x in row.values()):
+                    raise Invalid("runs and verdicts must be objects of plain values")
             for r in runs:
                 self.q("INSERT INTO run VALUES (?,?,?,?,?,?,?)", (tenant, r["run_id"], r["contract_id"], r["contract_version"],
                        r["subject_ref"], r["actor"], r["started_at"]))

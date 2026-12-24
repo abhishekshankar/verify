@@ -1,0 +1,36 @@
+{
+  "id": "case.closed.salesforce",
+  "version": "1.0.0",
+  "owner": "support",
+  "target_system": "rest",
+  "subject_ref": "case:{case}",
+  "subject_present": "case.exists",
+  "source": {
+    "url": "https://{env:SALESFORCE_VERIFY_HOST}/services/data/v61.0/sobjects/Case/{case}?fields=IsClosed,Status",
+    "auth": {
+      "env": "SALESFORCE_VERIFY_TOKEN"
+    },
+    "fields": {
+      "case.exists": "",
+      "case.is_closed": "/IsClosed",
+      "case.status": "/Status"
+    }
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "case.is_closed",
+      "op": "eq",
+      "value": true
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "case.exists",
+    "case.is_closed",
+    "case.status"
+  ]
+}

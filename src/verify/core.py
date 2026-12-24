@@ -1,5 +1,5 @@
 """Verify core: contracts -> independent readback -> 5 verdicts -> hash-chained ledger."""
-import sqlite3, json, hashlib, time, uuid
+import sqlite3, json, hashlib, re, time, uuid
 from datetime import datetime, timezone
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -200,6 +200,8 @@ def claim_fields(contract):
         for c in contract.get(g, []):
             v = c.get("value")
             if isinstance(v, str) and v.startswith("{") and v.endswith("}"): need.add(v[1:-1])
+    source = contract.get("source") or {}                      # rest: {name} in the url; sql: :name in the query
+    need |= set(re.findall(r"\{(\w+)\}", source.get("url", ""))) | set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", source.get("query", "")))
     return need
 
 

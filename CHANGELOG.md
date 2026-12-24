@@ -1,4 +1,9 @@
 # Changelog
+## 0.5.0 (2026-12-24)
+- `rest`: a reader for any JSON REST API, described in the contract (`source`: url, credential, JSON Pointers). GET only, https only, redirects not followed, claim values percent-encoded, the claim can never choose the host. A field that is absent blocks unless the contract calls it optional, so a typo cannot pass a check
+- `sql`: a reader for SQLite and PostgreSQL (`pip install 'verify-outcomes[postgres]'`), one read-only SELECT with bound values; two rows for one record block
+- Contracts and `verify init` for Salesforce cases, Jira issues, Google Sheets cells and a SQL order. Tested against a local web server, SQLite and PostgreSQL; no live run against Salesforce, Jira or Google yet
+- Environment variables named by a contract must have VERIFY in their name, so a contract cannot send away another credential
 ## 0.4.3 (2026-11-08)
 - Comparisons treat a numeric string as a number when the other side is a number (`"749.95"` == `749.95`). A correct Shopify refund claim sent with the amount as text failed live.
 

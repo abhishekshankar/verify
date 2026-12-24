@@ -1,0 +1,33 @@
+{
+  "id": "order.paid.sql",
+  "version": "1.0.0",
+  "owner": "finance",
+  "target_system": "sql",
+  "subject_ref": "order:{order_id}",
+  "subject_present": "order.status",
+  "source": {
+    "dsn_env": "SHOP_VERIFY_DSN",
+    "query": "SELECT status AS \"order.status\", total AS \"order.total\" FROM orders WHERE id = :order_id"
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "order.status",
+      "op": "eq",
+      "value": "paid"
+    },
+    {
+      "path": "order.total",
+      "op": "eq",
+      "value": "{total}"
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "order.status",
+    "order.total"
+  ]
+}

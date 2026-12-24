@@ -6,13 +6,13 @@
   verify ledger <db>
   verify ledger export <db> [out.jsonl]     hash-chained JSONL + chain head
   verify ledger verify <export.jsonl>      check an export offline
-  verify init {stripe,zendesk,hubspot,intercom,shopify} [dir]
+  verify init {stripe,zendesk,hubspot,intercom,shopify,salesforce,jira,googlesheets,sql} [dir]
   verify --version
   verify demo {local,stripe,zendesk}
   verify selfcheck
 """
 import json, os, sys
-from . import contract, hubspot, intercom, local, shopify, stripe, zendesk
+from . import contract, hubspot, intercom, local, rest, shopify, sql, stripe, zendesk
 from . import __version__
 from .core import BadClaim, Ledger, verify, verify_export
 
@@ -40,7 +40,9 @@ def reader_for(c):
         shop, tok = os.environ.get("SHOPIFY_SHOP"), os.environ.get("SHOPIFY_VERIFY_TOKEN")
         if not (shop and tok): sys.exit("Set SHOPIFY_SHOP (subdomain of .myshopify.com) and SHOPIFY_VERIFY_TOKEN (custom app Admin API token, read_orders scope only).")
         return shopify.make_reader(shopify.sh_http(shop, tok))
-    sys.exit(f"no adapter for target_system {t!r} (have: stripe, zendesk, hubspot, intercom, shopify)")
+    if t == "rest": return rest.make_reader(c)
+    if t == "sql": return sql.make_reader(c)
+    sys.exit(f"no adapter for target_system {t!r} (have: stripe, zendesk, hubspot, intercom, shopify, rest, sql)")
 
 
 def check(contract_path, claim_path, ledger_path="verify.db"):
@@ -75,12 +77,15 @@ CLAIMS = {"stripe": {"actor": "support-agent", "charge_id": "ch_...", "refund_id
           "intercom": {"actor": "support-agent", "conversation": "123"},
           "shopify": {"actor": "support-agent", "order": "123", "refund_id": "456", "amount": 50.0}}
 
+TEMPLATES = {**rest.TEMPLATES, "sql": sql.TEMPLATE}   # read by the general rest and sql readers
+
 
 def init(system, d="."):
-    mod = {"stripe": stripe, "zendesk": zendesk, "hubspot": hubspot, "intercom": intercom, "shopify": shopify}[system]
+    if system in TEMPLATES: contract_, claim = TEMPLATES[system]
+    else: contract_, claim = {"stripe": stripe, "zendesk": zendesk, "hubspot": hubspot, "intercom": intercom, "shopify": shopify}[system].CONTRACT, CLAIMS[system]
     os.makedirs(os.path.join(d, "contracts"), exist_ok=True)
-    paths = [os.path.join(d, "contracts", mod.CONTRACT["id"] + ".json"), os.path.join(d, f"claim.{system}.json")]
-    for p, body in zip(paths, (mod.CONTRACT, CLAIMS[system])):
+    paths = [os.path.join(d, "contracts", contract_["id"] + ".json"), os.path.join(d, f"claim.{system}.json")]
+    for p, body in zip(paths, (contract_, claim)):
         if os.path.exists(p): print(f"exists, kept: {p}"); continue
         with open(p, "w") as f: json.dump(body, f, indent=2); f.write("\n")
         print(f"wrote {p}")
@@ -91,7 +96,7 @@ def init(system, d="."):
 def main(argv=None):
     a = sys.argv[1:] if argv is None else argv
     if a[:1] in (["--version"], ["-V"]): print(f"verify {__version__}"); return 0
-    if a[:1] == ["init"] and len(a) in (2, 3) and a[1] in CLAIMS: return init(*a[1:])
+    if a[:1] == ["init"] and len(a) in (2, 3) and (a[1] in CLAIMS or a[1] in TEMPLATES): return init(*a[1:])
     if a[:2] == ["ledger", "export"] and len(a) in (3, 4):
         out = open(a[3], "w") if len(a) == 4 else sys.stdout
         head = Ledger(a[2]).export(out)
@@ -127,7 +132,7 @@ def main(argv=None):
     if a[:2] == ["demo", "local"]: local.demo(); return 0
     if a[:2] == ["demo", "stripe"]: stripe.main(); return 0
     if a[:2] == ["demo", "zendesk"]: zendesk.main(); return 0
-    if a[:1] == ["selfcheck"]: local.check(); stripe.check(); zendesk.check(); hubspot.check(); intercom.check(); shopify.check(); return 0
+    if a[:1] == ["selfcheck"]: local.check(); stripe.check(); zendesk.check(); hubspot.check(); intercom.check(); shopify.check(); rest.check(); sql.check(); return 0
     print(__doc__); return 2
 
 

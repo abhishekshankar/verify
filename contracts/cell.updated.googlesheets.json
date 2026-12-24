@@ -1,0 +1,37 @@
+{
+  "id": "cell.updated.googlesheets",
+  "version": "1.0.0",
+  "owner": "operations",
+  "target_system": "rest",
+  "subject_ref": "cell:{sheet}/{cell}",
+  "subject_present": "cell.readable",
+  "source": {
+    "url": "https://sheets.googleapis.com/v4/spreadsheets/{sheet}/values/{cell}",
+    "auth": {
+      "env": "GOOGLE_VERIFY_TOKEN"
+    },
+    "fields": {
+      "cell.readable": "",
+      "cell.value": "/values/0/0"
+    },
+    "optional": [
+      "cell.value"
+    ]
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "cell.value",
+      "op": "eq",
+      "value": "{value}"
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "cell.readable",
+    "cell.value"
+  ]
+}

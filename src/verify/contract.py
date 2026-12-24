@@ -1,5 +1,6 @@
 """Load and validate outcome contracts (JSON). Rules from the outcome contract schema v0.1."""
 import json
+from . import rest, sql
 from .core import OPS
 
 REQUIRED = ("id", "version", "owner", "target_system", "subject_ref", "postconditions",
@@ -23,6 +24,9 @@ def validate(c):
             if chk.get("path") not in scope: errs.append(f"{where}: path {chk.get('path')!r} not in scope")
     sp = c.get("subject_present")
     if sp and sp not in scope: errs.append(f"subject_present {sp!r} not in scope")
+    if c["target_system"] in ("rest", "sql"):
+        errs += (rest if c["target_system"] == "rest" else sql).problems(c)
+        if not sp: errs.append("subject_present is required: the field that is there when the record is")
     return errs
 
 

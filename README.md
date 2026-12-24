@@ -50,6 +50,14 @@ ZENDESK_SUBDOMAIN=... ZENDESK_AGENT_OAUTH=... ZENDESK_VERIFY_TOKEN=... verify de
 `STRIPE_VERIFY_KEY` should be a restricted key with Charges and Refunds set to Read.
 `ZENDESK_VERIFY_TOKEN` should be an OAuth token with scope `read`. `HUBSPOT_VERIFY_TOKEN` should be a private-app token with only `crm.objects.deals.read`. `INTERCOM_VERIFY_TOKEN` should be an Intercom app access token with only the Read conversations permission. `SHOPIFY_SHOP` (the `*.myshopify.com` subdomain) and `SHOPIFY_VERIFY_TOKEN` should come from a custom app with only `read_orders`. Live Stripe keys are refused.
 
+### Any REST API or SQL database
+No adapter for your system? Describe the readback in the contract: a URL and JSON paths (`"target_system": "rest"`), or one `SELECT` (`"target_system": "sql"`, SQLite and PostgreSQL). Start from a ready-made one:
+```bash
+verify init salesforce      # or jira, googlesheets, sql
+JIRA_VERIFY_HOST=acme.atlassian.net JIRA_VERIFY_TOKEN=me@acme.example:api-token verify check contracts/issue.done.jira.json claim.jira.json
+```
+Details and limits: `docs/ADAPTERS.md`.
+
 ## Check one real action
 Write a contract once, then check each claim the agent makes. The exit code is 0 only on `pass`, so it can gate a pipeline. A claim missing a field the contract needs is rejected (exit 2) before anything is read.
 ```bash
@@ -78,7 +86,7 @@ verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verif
 ## Layout
 Python API: `verify.check(contract, claim, reader)`; see `docs/ADAPTERS.md`. Contracts: `docs/CONTRACTS.md`.
 
-`src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`). The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`.
+`src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`). The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`. `rest.py` and `sql.py` read any other system as the contract describes it (tested on local servers; no live Salesforce, Jira or Google run yet).
 
 ## Status
-v0.4.3 on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.
+v0.5.0 in this repository, v0.4.3 on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.

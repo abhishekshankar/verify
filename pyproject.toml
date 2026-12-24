@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verify-outcomes"
-version = "0.4.3"
+version = "0.5.0"
 description = "Independent readback verification for AI agents and automations. Unknown fails closed."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = []
+optional-dependencies = { postgres = ["psycopg[binary]>=3.1"] }
 keywords = ["ai-agents", "verification", "audit", "stripe", "zendesk", "hubspot", "llmops"]
 classifiers = [
   "Development Status :: 3 - Alpha",

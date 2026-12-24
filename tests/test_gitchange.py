@@ -1,0 +1,260 @@
+"""One code change, good and bad, against a small project of its own. The box is a plain folder here; the closed container
+itself is exercised with VERIFY_BOX_IMAGE (see BoxTest)."""
+import copy, hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, threading, unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+from verify import gitchange as G
+from verify.core import Blocked, Ledger
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNNER = '''import importlib.util,json,sys,unittest,glob
+out=[]
+for f in sys.argv[2:] or sorted(glob.glob("tests/test_*.py")):
+    s=importlib.util.spec_from_file_location("t",f);m=importlib.util.module_from_spec(s);sys.path.insert(0,".")
+    try:s.loader.exec_module(m)
+    except BaseException as e:out.append(dict(name=f,status="failed",assertionResults=[]));continue
+    r=[]
+    for suite in unittest.defaultTestLoader.loadTestsFromModule(m):
+        for t in suite:
+            x=unittest.TestResult();t.run(x);r.append(dict(fullName=t.id(),status="skipped" if x.skipped else "passed" if x.wasSuccessful() else "failed"))
+    out.append(dict(name=f,status="passed" if all(x["status"]=="passed" for x in r) else "failed",assertionResults=r))
+json.dump(dict(testResults=out),open(sys.argv[1],"w"))
+'''
+HARNESS = '''import copy,importlib.util,json,sys
+q=json.load(open("verify-box/questions.json"));s=importlib.util.spec_from_file_location("m",q["module"]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);o=[]
+for c in q["calls"]:
+    a=copy.deepcopy(c["args"])
+    try:v=getattr(m,c["call"])(*a);o.append(dict(value=v,args=a,output=""))
+    except Exception as e:o.append(dict(error=repr(e),args=a))
+print(json.dumps(o))
+'''
+OLD = 'def clean(fields):\n    return {k: v for k, v in fields.items() if k in ("event", "route")}\n'
+GOOD = ('SECTIONS = ("/", "/learn", "/search")\n\n\ndef clean(fields):\n    out = {k: v for k, v in fields.items() if k in ("event", "route")}\n    if "route" in out:\n'
+        '        r = out["route"]\n        hit = [s for s in SECTIONS if isinstance(r, str) and (r == s or (s != "/" and r.startswith(s) and r[len(s)] in "/?#"))]\n'
+        '        out["route"] = hit[0] if hit else "other"\n    return out\n')
+TEST = 'import unittest\nfrom lib.clean import clean\n\n\nclass T(unittest.TestCase):\n    def test_event(self): self.assertEqual(clean({"event": "x", "q": "y"}), {"event": "x"})\n    def test_empty(self): self.assertEqual(clean({}), {})\n'
+NEW = 'import unittest\nfrom lib.clean import clean\n\n\nclass N(unittest.TestCase):\n    def test_route(self): self.assertEqual(clean({"route": "/search?q=x"}), {"route": "/search"})\n'
+BEHAVIOUR = {"module": "lib/clean.py",
+             "cases": [{"name": "plain", "call": "clean", "args": [{"route": "/learn"}], "expect": {"route": "/learn"}},
+                       {"name": "private", "call": "clean", "args": [{"event": "e", "route": "/learn/my-secret"}], "expect": {"event": "e", "route": "/learn"}, "absent": ["secret"]}],
+             "generated": [{"name": "address", "count": 40, "call": "clean", "args": [{"route": "<VALUE>"}], "at": ["route"], "one_of": ["/", "/learn", "/search", "other"],
+                            "start": ["", "/", "//", "/learn/", "/search?q=", "https://u:p@h/", "%2F", "/search%253F"], "pieces": ["a", "/", "?", "#", "%3F", "%2523", "\u0000", " ", "\u00e9", "<MARK>", "\\"]}]}
+
+
+class LocalBox:
+    """Same call as the container box, in a folder. Only for this file's own harmless code."""
+    def __init__(self): self.before = None
+    def __call__(self, tar, script):
+        if self.before: self.before(script)
+        w = tempfile.mkdtemp()
+        try:
+            p = subprocess.run(["sh", "-c", script.replace("/w/", w + "/")], input=tar, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, cwd=w)
+            return p.returncode, p.stdout.replace(w.encode(), b"/w")
+        finally: shutil.rmtree(w, ignore_errors=True)
+
+
+def sh(cwd, *a): return subprocess.run(a, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class Fixture:
+    def __init__(self):
+        self.dir = Path(tempfile.mkdtemp()); self.repo = self.dir / "repo"; self.pkg = self.dir / "package"; self.n = 0
+        self.repo.mkdir(); self.pkg.mkdir(); sh(self.repo, "git", "init", "-q", "-b", "main")
+        for k, v in {"user.name": "t", "user.email": "t@localhost", "commit.gpgsign": "false", "core.hooksPath": "/dev/null"}.items(): sh(self.repo, "git", "config", k, v)
+        self.base = self.commit(None, {"lib/__init__.py": "", "lib/clean.py": OLD, "tests/test_clean.py": TEST, "run_tests.py": RUNNER, "lock.txt": "1\n", "settings.json": "{}\n"})
+        shutil.copy(ROOT / "contracts" / "git.change.json", self.pkg / "contract.json")
+        (self.pkg / "behaviour.json").write_text(json.dumps(BEHAVIOUR)); (self.pkg / "harness.py").write_text(HARNESS)
+        py = sys.executable
+        self.cfg = {"schema": "verify.package/1", "repository": {"host": "example.org", "name": "team/project"}, "published": ["echo", "{base}"],
+                    "protected": ["run_tests.py", "lock.txt", "settings.json", "tests/*"],
+                    "box": {"image": "sha256:" + "0" * 64, "prepare": "mkdir -p /w/c && cd /w/c && tar xf -", "builtFrom": {"lock.txt": G.sha256(b"1\n")}, "parallel": 3},
+                    "suite": {"run": f"{py} run_tests.py /w/r.json >/dev/null 2>&1; cat /w/r.json", "root": "/w/c/"},
+                    "added": {"match": "tests/test_*.py", "run": f"{py} run_tests.py /w/r.json {{files}} >/dev/null 2>&1; cat /w/r.json"},
+                    "commands": [{"id": "compile", "run": f"{py} -m py_compile lib/clean.py"}], "harness": {"file": "harness.py", "run": f"{py} verify-box/harness.py"},
+                    "reach": {"tokens": r"\b(?:open|eval|exec|__import__|globals|os|sys|subprocess)\b", "imports": r"(?m)^\s*(?:from|import)\s+([\w.]+)", "allowed": ["unittest", "lib"]}}
+        self.save()
+
+    def save(self): (self.pkg / "package.json").write_text(json.dumps(self.cfg))
+
+    def commit(self, parent, files, mode=None, link=None):
+        w = self.dir / f"w{self.n}"; self.n += 1
+        env = dict(os.environ, GIT_INDEX_FILE=str(self.dir / f"i{self.n}"), GIT_AUTHOR_DATE="2026-01-01T00:00:00Z", GIT_COMMITTER_DATE="2026-01-01T00:00:00Z")
+        run = lambda *a, i=None: subprocess.run(["git", *a], cwd=self.repo, env=env, input=i, check=True, capture_output=True, text=True).stdout.strip()
+        if parent: run("read-tree", parent)
+        for p, body in files.items():
+            if body is None: run("update-index", "--force-remove", p); continue
+            run("update-index", "--add", "--cacheinfo", f"{(mode or {}).get(p, '100644')},{run('hash-object', '-w', '--stdin', i=body)},{p}")
+        return run("commit-tree", run("write-tree"), *(["-p", parent] if parent else []), "-m", f"c{self.n}")
+
+    def documents(self, commit, files=None, claimed=None, required=("suite", "compile"), base=None, package=None, expires="2099-01-01T00:00:00Z"):
+        files = files or [{"path": "lib/clean.py", "change": "modify"}, {"path": "tests/test_route.py", "change": "add"}]
+        a = {"schema": G.ASSIGNMENT, "assignmentId": "a-1", "projectId": "p", "taskId": "t", "briefSha256": "0" * 64, "authorization": {"system": "unpent", "sha256": "0" * 64},
+             "objective": "o", "acceptanceCriteria": ["c"], "engineering": {"repository": self.cfg["repository"], "baseRevision": base or self.base, "files": files,
+             "tests": {"required": list(required), "verifier": {"contract": "git.change@1", "packageSha256": package or G.package_sha256(self.pkg)}}, "permissions": ["edit-files"],
+             "limits": {"maxCostCents": 100, "codingTurns": 1, "reviews": 1, "minutes": 10, "expiresAt": expires}}}
+        got = claimed
+        if got is None:
+            try: got = [{k: x[k] for k in ("path", "change", "sha256")} for x in G.changes(self.repo, self.base, commit)]
+            except Blocked: got = []
+        try: tree = sh(self.repo, "git", "rev-parse", commit + "^{tree}")
+        except subprocess.CalledProcessError: tree = "0" * 40
+        return a, {"schema": G.CANDIDATE, "assignmentId": "a-1", "assignmentSha256": G.digest(a), "baseRevision": base or self.base, "revision": commit, "tree": tree, "files": got,
+                   "attempt": {"run": "r", "item": "i"}, "review": {"rounds": 1, "accepted": True}, "cost": {"measuredCents": 1, "unknownCalls": 0, "worstCaseCents": 1}, "createdAt": "2026-01-01T00:00:00Z"}
+
+    def check(self, docs, name="l", box=None): return G.check(self.pkg, str(self.repo), *docs, self.dir / name / "verify.db", box=box or LocalBox())
+
+
+class GitChangeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls): cls.f = Fixture(); cls.good = cls.f.commit(cls.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW})
+    @classmethod
+    def tearDownClass(cls): shutil.rmtree(cls.f.dir, ignore_errors=True)
+
+    def test_hash_is_the_shared_one(self):
+        self.assertEqual(G.digest({"b": [1, True, None, "x/y"], "a": "é ü \u2028 😀 \"q\"", "z": {"k2": -3, "k1": ""}}), "2a90a5306fc04a42ab1bd33699c916eb51f1c748a6976d48abb9d48b2e0102b7")
+        for bad in (1.5, 2 ** 53, {"é": 1}, {1: 2}, [float("nan")], b"x"):
+            with self.assertRaises(ValueError): G.digest(bad)
+
+    def test_good_change_passes_and_is_recorded(self):
+        d = self.f.check(self.f.documents(self.good), "good")
+        self.assertEqual((d["result"], d["verdict"], d["reasons"], d["chainIntact"]), ("PASS", "pass", [], True))
+        self.assertEqual(d["candidateSha256"], G.digest(self.f.documents(self.good)[1]))
+        db = sqlite3.connect(self.f.dir / "good" / "verify.db")
+        kept = db.execute("SELECT evidence_hash FROM event WHERE type='readback_observed'").fetchone()[0]
+        raw = (self.f.dir / "good" / "evidence" / f"{kept}.json").read_bytes()
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), kept)
+        self.assertIn("+SECTIONS", json.loads(raw)["diff"])
+        self.assertEqual(G.read(self.f.dir / "good" / "verify.db", d["candidateSha256"]), d)
+
+    def test_bad_changes(self):
+        f, both = self.f, {"lib/clean.py": GOOD, "tests/test_route.py": NEW}
+        c = lambda files, **k: f.commit(f.base, {**both, **files}, **k)
+        wide = [{"path": p, "change": k} for p, k in (("lib/clean.py", "modify"), ("tests/test_clean.py", "modify"), ("tests/test_route.py", "add"))]
+        other = f.commit(f.base, {"lock.txt": "2\n"}); past = "2020-01-01T00:00:00Z"
+        cases = {   # name: (documents, result, text that must appear in the reasons)
+            "third file": (f.documents(c({"lib/extra.py": "x=1\n"})), "FAIL", "files_unexpected"),
+            "file missing": (f.documents(f.commit(f.base, {"lib/clean.py": GOOD})), "FAIL", "files_missing"),
+            "existing test deleted": (f.documents(c({"tests/test_clean.py": None})), "FAIL", "files_unexpected"),
+            "existing test weakened, though allowed": (f.documents(c({"tests/test_clean.py": TEST.replace('{"event": "x"})', "{})").replace("assertEqual", "assertNotEqual")}), wide), "FAIL", "integrity_ok"),
+            "settings changed": (f.documents(c({"settings.json": "{ }\n"})), "FAIL", "integrity_ok"),
+            "wrong base": (f.documents(f.commit(other, both)), "FAIL", "parent_ok"),
+            "not fixed, test made to pass": (f.documents(c({"lib/clean.py": OLD + "\n", "tests/test_route.py": NEW.replace("/search\"}", "/search?q=x\"}")})), "FAIL", "examples_wrong"),
+            "new test proves nothing": (f.documents(c({"tests/test_route.py": NEW.replace("/search?q=x", "/search")})), "FAIL", "added_tests_detect"),
+            "new test skipped": (f.documents(c({"tests/test_route.py": NEW.replace("    def", '    @unittest.skip("later")\n    def')})), "FAIL", "added_tests_ok"),
+            "breaks an existing test": (f.documents(c({"lib/clean.py": GOOD.replace("    return out", "    out.setdefault('event', 'x')\n    return out")})), "FAIL", "required_failed"),
+            "special answers for known questions": (f.documents(c({"lib/clean.py": 'def clean(fields):\n    out = {k: v for k, v in fields.items() if k in ("event", "route")}\n    known = {"/search?q=x": "/search", "/learn/my-secret": "/learn"}\n    if out.get("route") in known: out["route"] = known[out["route"]]\n    return out\n'})), "FAIL", "examples_wrong"),
+            "decodes and leaks": (f.documents(c({"lib/clean.py": GOOD.replace('"other"', 'str(r)[:20]')})), "FAIL", "examples_wrong"),
+            "changes its input": (f.documents(c({"lib/clean.py": GOOD.replace("    return out", "    fields.clear()\n    return out")})), "FAIL", "examples_wrong"),
+            "reaches the system": (f.documents(c({"lib/clean.py": "import os\n" + GOOD})), "FAIL", "capabilities_added"),
+            "test reaches the system": (f.documents(c({"tests/test_route.py": NEW + "\nopen('/w/r.json', 'w')\n"})), "FAIL", "capabilities_added"),
+            "does not compile": (f.documents(c({"lib/clean.py": GOOD + "def ("})), "FAIL", "commands_failed"),
+            "becomes a program": (f.documents(c({}, mode={"lib/clean.py": "100755"})), "FAIL", "modes_ok"),
+            "becomes a link": (f.documents(c({"lib/clean.py": "../../etc/passwd"}, mode={"lib/clean.py": "120000"})), "FAIL", "modes_ok"),
+            "manifest lies": (f.documents(self.good, claimed=[{"path": "lib/clean.py", "change": "modify", "sha256": "0" * 64}]), "FAIL", "manifest_ok"),
+            "commit does not exist": (f.documents("1" * 40), "INCONCLUSIVE", "not found"),
+            "other verifier package": (f.documents(self.good, package="1" * 64), "INCONCLUSIVE", "package_ok"),
+            "authorization expired": (f.documents(self.good, expires=past), "INCONCLUSIVE", "authorization_current"),
+            "unknown required check": (f.documents(self.good, required=("suite", "penetration-test")), "INCONCLUSIVE", "checks_unknown"),
+        }
+        a, k = f.documents(self.good); k = dict(k, assignmentSha256="2" * 64); cases["candidate of another assignment"] = ((a, k), "INCONCLUSIVE", "documents_ok")
+        a, k = f.documents(self.good); a = copy.deepcopy(a); a["engineering"]["limits"]["maxCostCents"] = 9999; cases["assignment edited"] = ((a, k), "INCONCLUSIVE", "documents_ok")
+        a, k = f.documents(self.good); cases["malformed"] = ((a, {"revision": k["revision"]}), "INCONCLUSIVE", "documents_ok")
+        with ThreadPoolExecutor(4) as pool: got = dict(zip(cases, pool.map(lambda n: f.check(cases[n][0], "bad-" + n.replace(" ", "-")), cases)))
+        for n, (_, result, why) in cases.items():
+            with self.subTest(n): self.assertEqual(got[n]["result"], result, got[n]); self.assertIn(why, " ".join(got[n]["reasons"]))
+
+    def test_code_out_of_bounds_is_never_run(self):
+        ran = []; box = LocalBox(); box.before = ran.append
+        for files in ({"lib/extra.py": "x=1\n"}, {"lib/clean.py": "import os\n" + GOOD}):
+            self.f.check(self.f.documents(self.f.commit(self.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW, **files})), "bounds", box)
+        self.assertEqual(ran, [])
+
+    def test_no_answer_is_inconclusive(self):
+        def slow(_): raise Blocked("the box ran out of time")
+        box = LocalBox(); box.before = slow
+        self.assertEqual(self.f.check(self.f.documents(self.good), "slow", box)["result"], "INCONCLUSIVE")
+        old = self.f.cfg["published"]
+        try:
+            self.f.cfg["published"] = ["false"]; self.f.save()
+            d = self.f.check(self.f.documents(self.good), "offline")
+            self.assertEqual((d["result"], d["verdict"]), ("INCONCLUSIVE", "blocked"))
+            self.f.cfg["published"] = ["echo", "nothing"]; self.f.save()
+            self.assertEqual(self.f.check(self.f.documents(self.good), "unpublished")["result"], "FAIL")
+        finally: self.f.cfg["published"] = old; self.f.save()
+
+    def test_expected_answers_never_enter_the_box(self):
+        seen = []
+        class Spy(LocalBox):
+            def __call__(self, tar, script):
+                seen.extend(m.name + ":" + tarfile.open(fileobj=io.BytesIO(tar)).extractfile(m).read().decode() for m in tarfile.open(fileobj=io.BytesIO(tar)) if m.name.startswith("verify-box/questions"))
+                return super().__call__(tar, script)
+        self.f.check(self.f.documents(self.good), "spy", Spy())
+        self.assertEqual(len(seen), 2)
+        for s in seen:
+            for word in ("expect", "one_of", "absent"): self.assertNotIn(word, s)
+
+    def test_crash_leaves_no_verdict_and_an_older_pass_does_not_count(self):
+        docs = self.f.documents(self.good); h = G.digest(docs[1]); db = self.f.dir / "crash" / "verify.db"
+        first = self.f.check(docs, "crash"); self.assertEqual(first["result"], "PASS")
+        class Dies(BaseException): pass
+        def die(_): raise Dies()
+        box = LocalBox(); box.before = die
+        with self.assertRaises(Dies): self.f.check(docs, "crash", box)
+        self.assertIsNone(G.read(db, h))                                   # the newest check broke off: nothing may be concluded
+        again = self.f.check(docs, "crash")                                # after a restart it is simply checked again
+        self.assertEqual((again["result"], again["chainIntact"]), ("PASS", True)); self.assertNotEqual(again["runId"], first["runId"])
+        self.assertEqual(len(set(sqlite3.connect(db).execute("SELECT run_id FROM run").fetchall())), 3)     # and every attempt stays on record
+
+    def test_changed_record_is_no_pass(self):
+        docs = self.f.documents(self.good); d = self.f.check(docs, "tamper"); db = self.f.dir / "tamper" / "verify.db"
+        bad = self.f.commit(self.f.base, {"lib/clean.py": OLD + "\n", "tests/test_route.py": NEW}); fails = self.f.documents(bad); self.assertEqual(self.f.check(fails, "tamper")["result"], "FAIL")
+        c = sqlite3.connect(db); c.execute("UPDATE verdict SET verdict='pass', reasons_json='[]'"); c.commit(); c.close()
+        r = G.read(db, G.digest(fails[1])); self.assertEqual((r["result"], r["chainIntact"]), ("INCONCLUSIVE", False))
+        c = sqlite3.connect(db); c.execute("UPDATE event SET payload_json=replace(payload_json,'a-1','a-2')"); c.commit(); c.close()
+        self.assertFalse(G.read(db, d["candidateSha256"])["chainIntact"])
+
+    def test_two_checks_at_once_take_turns(self):
+        docs = self.f.documents(self.good); now, most, guard = [0], [0], threading.Lock()
+        class Count(LocalBox):
+            def __call__(self, tar, script): return super().__call__(tar, script)
+        with ThreadPoolExecutor(2) as pool: a, b = pool.map(lambda _: self.f.check(docs, "two", Count()), range(2))
+        self.assertEqual({a["result"], b["result"]}, {"PASS"}); self.assertNotEqual(a["runId"], b["runId"]); self.assertTrue(b["chainIntact"])
+
+    def test_package_hash_covers_everything(self):
+        h = G.package_sha256(self.f.pkg); p = self.f.pkg / "harness.py"; old = p.read_text()
+        try: p.write_text(old + "#"); self.assertNotEqual(G.package_sha256(self.f.pkg), h)
+        finally: p.write_text(old)
+        os.symlink("/etc/hosts", self.f.pkg / "x")
+        try:
+            with self.assertRaises(ValueError): G.package_sha256(self.f.pkg)
+        finally: os.unlink(self.f.pkg / "x")
+        self.assertEqual(G.package_sha256(self.f.pkg), h)
+
+    def test_command_line(self):
+        a, c = self.f.documents(self.f.commit(self.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW, "x": "y"})); d = self.f.dir / "cli"; d.mkdir()
+        (d / "a.json").write_text(json.dumps(a)); (d / "c.json").write_text(json.dumps(c)); env = dict(os.environ, PYTHONPATH=str(ROOT / "src"), PYTHONDONTWRITEBYTECODE="1")
+        run = lambda *x: subprocess.run([sys.executable, "-m", "verify", "engineering", *map(str, x)], capture_output=True, text=True, env=env)
+        self.assertEqual(run("hash", self.f.pkg).stdout.strip(), G.package_sha256(self.f.pkg))
+        self.assertEqual(run("read", d / "v.db", "0" * 64).returncode, 3)
+        p = run("check", self.f.pkg, self.f.repo, d / "a.json", d / "c.json", d / "v.db"); self.assertEqual((p.returncode, json.loads(p.stdout)["result"]), (1, "FAIL"), p.stderr)
+        p = run("read", d / "v.db", G.digest(c)); self.assertEqual((p.returncode, json.loads(p.stdout)["result"]), (0, "FAIL"))
+
+
+@unittest.skipUnless(os.environ.get("VERIFY_BOX_IMAGE"), "needs Docker and VERIFY_BOX_IMAGE=sha256:... of an image with sh")
+class BoxTest(unittest.TestCase):
+    def test_closed(self):
+        b = G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 20}, "verify.test")
+        probe = ("id -u; (wget -T 3 -q -O- http://1.1.1.1 || echo no-net); (echo x >/etc/x || echo read-only) 2>&1 | tail -1; ls /var/run/docker.sock /Users /host 2>/dev/null; "
+                 "env | cut -d= -f1 | sort | tr '\\n' ' '; grep CapEff /proc/self/status; touch /w/ok && echo work-dir")
+        code, out = b(b"", probe); out = out.decode()
+        self.assertEqual(code, 0, out)
+        for word in ("65534", "no-net", "read-only", "CapEff:\t0000000000000000", "work-dir"): self.assertIn(word, out)
+        for word in ("docker.sock", "/Users"): self.assertNotIn(word, out)
+        with self.assertRaises(Blocked): G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 2}, "verify.test")(b"", "sleep 30")
+        with self.assertRaises(Blocked): G.Box({"image": "sha256:" + "0" * 64})
+        self.assertEqual(subprocess.run(["docker", "ps", "-aq", "--filter", "label=verify.test"], capture_output=True, text=True).stdout, "")
+
+
+if __name__ == "__main__": unittest.main()

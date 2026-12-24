@@ -10,6 +10,7 @@
   verify --version
   verify demo {local,stripe,zendesk}
   verify selfcheck
+  verify engineering {hash,check,read} ...   one code change in a Git repository (see docs/GIT-CHANGE.md)
 """
 import json, os, sys
 from . import contract, hubspot, intercom, local, shopify, stripe, zendesk
@@ -124,6 +125,9 @@ def main(argv=None):
         ok = led.verify_chain()
         print("hash chain intact:", ok)
         return 0 if ok else 1
+    if a[:1] == ["engineering"]:
+        from . import gitchange
+        return gitchange.main(a[1:])
     if a[:2] == ["demo", "local"]: local.demo(); return 0
     if a[:2] == ["demo", "stripe"]: stripe.main(); return 0
     if a[:2] == ["demo", "zendesk"]: zendesk.main(); return 0

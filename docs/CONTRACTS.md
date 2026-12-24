@@ -24,7 +24,7 @@ A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value`
 | `op` | True when |
 |---|---|
 | `eq` / `ne` | observed equals / differs |
-| `gt` / `lt` | observed is present and greater / less. Both must be numbers (also as text), or times of one kind |
+| `gt` / `lt` | observed is present and greater / less. Both must be numbers (also as text), or times of one kind. Not for version numbers: 1.9 is greater than 1.10 |
 | `exists` | observed is not null |
 
 ## Verdict order

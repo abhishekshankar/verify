@@ -12,12 +12,12 @@ class Blocked(Exception):
 
 # ---------------- evaluation ----------------
 NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*", re.A)
-TIME = re.compile(r"(\d{4}-\d\d-\d\d)(?:[T ](\d\d:\d\d)(?::(\d\d)(?:\.(\d{1,6}))?)?(Z|[+-]\d\d(?::?\d\d)?)?)?", re.A)
+TIME = re.compile(r"(\d{4}-\d\d-\d\d)(?:[T ](\d\d:\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?(Z|[+-]\d\d(?::?\d\d)?)?)?", re.A)
 
 def _number(v):
     """A number, or a text that is one ("749.95": money arrives as text from many APIs), exactly. Else None."""
     if isinstance(v, bool) or not isinstance(v, (int, float, str)) or (isinstance(v, str) and not NUMBER.fullmatch(v)): return None
-    try: n = Decimal(str(v))
+    try: n = Decimal(v) if isinstance(v, float) and abs(v) >= 2**53 else Decimal(str(v))   # 0.1 is "0.1"; a large float is a whole number
     except InvalidOperation: return None
     return n if n.is_finite() else None
 
@@ -26,6 +26,7 @@ def _time(v):
     m = TIME.fullmatch(v) if isinstance(v, str) else None
     if not m: return None
     day, minute, second, part, zone = m.groups()
+    if (part or "")[6:].strip("0"): raise TypeError             # finer than Python can hold
     if zone: zone = "+00:00" if zone == "Z" else f"{zone[:3]}:{zone[3:].strip(':') or '00'}"
     try: return datetime.fromisoformat(f"{day}T{minute}:{second or '00'}.{(part or '').ljust(6, '0')}{zone or ''}") if minute else date.fromisoformat(day)
     except ValueError: return None
@@ -33,12 +34,12 @@ def _time(v):
 def _pair(a, b, order=False):
     """Two values as numbers or as times of one kind; as they are when only equality is asked. TypeError when that
     would be a guess: a guess can become a false pass."""
-    if a is None or b is None or type(a) is type(b) is bool: return a, b
+    if a is None or b is None or type(a) is type(b) is bool or (type(a) is type(b) is str and a == b and not order): return a, b
     if isinstance(a, bool) or isinstance(b, bool): raise TypeError
     x, y = _number(a), _number(b)
     if x is not None and y is not None:
         if not order and type(a) is type(b) is str:
-            if a != b and x == y: raise TypeError            # "7" and "007": one number, but perhaps two ids
+            if x == y: raise TypeError                         # "7" and "007": one number, but perhaps two ids
             return a, b
         return x, y
     x, y = _time(a), _time(b)
@@ -62,17 +63,20 @@ def evaluate(contract, fields, claim):
     def one(c):
         got, want = fields.get(c["path"]), resolve(c.get("value"), claim)
         try: return c, got, OPS[c["op"]](got, want)
-        except TypeError: raise Blocked(f"{c['path']} = {got!r} cannot be compared ({c['op']}) with {want!r}")
-    def run(checks): return [one(c) for c in checks]
+        except TypeError: unclear.append(f"{c['path']} = {got!r} cannot be compared ({c['op']}) with {want!r}")
+    def run(checks): return [r for r in map(one, checks) if r]
+    unclear = []
     pre = run(contract.get("preconditions", []))
     if not all(ok for *_, ok in pre):
         return "inapplicable", "L0", [f"precondition {c['path']}={got!r}" for c, got, ok in pre if not ok]
+    if unclear: raise Blocked("; ".join(unclear))
     if fields.get(contract.get("subject_present", "refund.amount")) in (None, False):   # subject record absent
         return "not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"]
     bad = [f"forbidden {c['path']}={got!r}" for c, got, hit in run(contract.get("forbidden", [])) if hit]
     bad += [f"{c['path']} = {got!r}, expected {c['op']} {resolve(c.get('value'), claim)!r}"
             for c, got, ok in run(contract["postconditions"]) if not ok]
-    return ("fail", "L2", bad) if bad else ("pass", contract["required_level"], [])
+    if unclear and not bad: raise Blocked("; ".join(unclear))    # what is certainly wrong stays a fail: a claim must not hide it
+    return ("fail", "L2", bad + unclear) if bad else ("pass", contract["required_level"], [])
 
 # ---------------- ledger (doc 03) ----------------
 LEDGER_SQL = """
@@ -294,7 +298,7 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
         ledger.event(run_id, "readback_observed", fields, evidence=raw)
         try: verdict, level, reasons = evaluate(contract, fields, claim)
         except Blocked as e: verdict, level, reasons = "blocked", "L0", [str(e)]
-        if verdict != "not_observed": break                    # retry only missing evidence
+        if verdict not in ("not_observed", "blocked"): break   # retry only missing evidence
     # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.
     # If a caller transaction is active at this point, a savepoint limits rollback on terminal failure.
     own = ledger._begin_writer()

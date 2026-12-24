@@ -28,7 +28,7 @@ Try the general readers first: they need no code.
 - `SHOP_VERIFY_DSN` is `sqlite:///relative.db`, `sqlite:////absolute.db` or `postgresql://…` (needs `pip install 'verify-outcomes[postgres]'`).
 - One `SELECT`, without comments; its column names are the scope paths. `:order_id` is a claim field, always bound. No row: `not_observed`. Two rows: `blocked`. It is stopped after 20 seconds, or after the role's own `statement_timeout`.
 - A decimal with more digits than a JSON number can hold, such as an average, is kept as text. Round it in the query: `round(avg(hours), 2)`.
-- SQLite finds the number 1 for the claims `"1"`, `" 1"` and `"01"`. PostgreSQL does not.
+- When the id column holds numbers, the claims `"1"`, `" 1"` and `"01"` all find record 1.
 - The connection is read-only, but a function called in a query can still act. Use a database role that can only read.
 
 Variables named in a contract must have `VERIFY` in their name: use a credential the acting agent does not have.

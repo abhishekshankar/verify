@@ -195,7 +195,7 @@ class Sql(unittest.TestCase):
     def test_sqlite(self): self.assertEqual(self.verdicts(f"sqlite:///{self.sqlite()}"), self.WANT)
 
     def test_sqlite_is_opened_read_only_and_never_created(self):
-        with self.assertRaises(sqlite3.OperationalError): sql._sqlite(self.sqlite(), "DELETE FROM orders", {})
+        with self.assertRaises(sqlite3.OperationalError): sql._sqlite(self.sqlite(), "DELETE FROM orders WHERE id = :id", {"id": 1})
         gone = os.path.join(tempfile.mkdtemp(), "gone.db")
         self.assertEqual(self.verdicts(f"sqlite:///{gone}")["o1"], "blocked")
         self.assertFalse(os.path.exists(gone))
@@ -212,10 +212,15 @@ class Sql(unittest.TestCase):
         for bad in (True, None, ["o1"], {"a": 1}):
             with self.assertRaises(core.Blocked): r(None, {"order_id": bad})
 
+    def test_a_claim_that_is_only_a_name_in_the_query_blocks(self):
+        c = {**sql.TEMPLATE[0], "source": {**sql.TEMPLATE[0]["source"], "query": "SELECT status AS \"order.status\", total AS \"order.total\", 1 AS [:order_id] FROM orders WHERE id = 'o1'"}}
+        self.assertEqual(set(self.verdicts(f"sqlite:///{self.sqlite()}", c).values()), {"blocked"})
+        self.assertEqual(contract.validate({**c, "source": {**c["source"], "query": "SELECT 1 FROM orders WHERE id = ANY(ARRAY[:order_id, 'a]b']) AND tags[1] = 'x'"}}), [])   # PostgreSQL
+
     def test_a_query_without_end_is_stopped(self):
         start = time.monotonic()
         with mock.patch.object(sql, "TIMEOUT_S", 0.3), self.assertRaises(sqlite3.OperationalError):
-            sql._sqlite(self.sqlite(), "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n", {})
+            sql._sqlite(self.sqlite(), "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n) SELECT count(*) FROM n WHERE :id = 1", {"id": 1})
         self.assertLess(time.monotonic() - start, 10)
 
     def test_values_keep_their_digits_and_their_moment(self):
@@ -231,7 +236,7 @@ class Sql(unittest.TestCase):
         fine = "SELECT status AS \"order.status\", total AS \"order.total\" FROM orders WHERE status <> 'void;--' AND id = :order_id AND status <> 'it''s'"
         self.assertEqual(contract.validate({**good, "source": {**good["source"], "query": fine}}), [])
         self.assertEqual(contract.validate(good), [])
-        for change, why in (({"query": "DELETE FROM orders WHERE id = :order_id"}, "SELECT"), ({"query": "SELECT 1 WHERE :a = 1; DROP TABLE x"}, "one statement"), ({"query": "SELECT 1"}, "claim field"), ({"query": "SELECT ':x' WHERE :a = 1"}, "literal"), ({"query": "SELECT 1 -- :order_id"}, "comments"), ({"query": "SELECT 1 /* :order_id */"}, "comments"), ({"query": "SELECT \":order_id\" FROM orders"}, "literal"), ({"query": "SELECT 1 AS [:order_id]"}, "literal"), ({"query": "SELECT 1 AS `:order_id`"}, "literal"), ({"dsn_env": "DATABASE_URL"}, "VERIFY in its name"), ({"dsn": "x"}, "unknown field")):
+        for change, why in (({"query": "DELETE FROM orders WHERE id = :order_id"}, "SELECT"), ({"query": "SELECT 1 WHERE :a = 1; DROP TABLE x"}, "one statement"), ({"query": "SELECT 1"}, "claim field"), ({"query": "SELECT ':x' WHERE :a = 1"}, "literal"), ({"query": "SELECT 1 -- :order_id"}, "comments"), ({"query": "SELECT 1 /* :order_id */"}, "comments"), ({"query": "SELECT \":order_id\" FROM orders"}, "literal"), ({"query": "SELECT 1 AS `:order_id`"}, "literal"), ({"dsn_env": "DATABASE_URL"}, "VERIFY in its name"), ({"dsn": "x"}, "unknown field")):
             errs = contract.validate({**good, "source": {**good["source"], **change}})
             self.assertTrue(any(why in e for e in errs), (change, errs))
 
@@ -276,6 +281,8 @@ class Core(unittest.TestCase):
                                  ("gt", late, "2026-12-24 20:00:00", False), ("gt", late + "Z", early, "block"), ("ne", late + "Z", late, "block"), ("lt", late + ".000+0000", "2026-12-24T23:00:00Z", True), ("gt", late, "2026-12-24", "block"),
                                  ("gt", "2026-01-02", "2026-01-01", True), ("gt", "10:00:00+05:30", "09:00:00+00:00", "block"), ("gt", "9999-12-31T23:59:59-05:00", late + "Z", True), ("eq", "2026-13-01T00:00", "2026-13-01T00:00", True),
                                  ("gt", late + ".5Z", late + ".25Z", True), ("eq", late + ".5Z", late + "Z", False), ("gt", float("inf"), 5, "block"),
+                                 ("eq", late + ".1234567Z", late + ".1234567Z", True), ("ne", late + ".1234567Z", late + ".1234567+00:00", "block"), ("eq", late + ".1000000Z", late + ".1Z", True),
+                                 ("eq", 2.0**60, 2**60, True), ("eq", 2.0**60, 1152921504606847000, False), ("eq", 0.1, "0.1", True),
                                  ("eq", True, 1, "block"), ("ne", False, 0, "block"), ("eq", True, True, True), ("eq", None, "x", False), ("gt", None, 5, False), ("gt", 5, None, "block")): self.assertEqual(op(name, a, b), want, (name, a, b))
 
     def test_a_check_needs_a_value_except_exists(self):
@@ -288,6 +295,19 @@ class Core(unittest.TestCase):
         c = {**sql.TEMPLATE[0], "settle_window_s": 0, "max_attempts": 1, "postconditions": [{"path": "order.total", "op": "gt", "value": 5}]}
         r = check(c, {"order_id": "1", "total": 1}, lambda *_: ({"order.status": "paid", "order.total": "many"}, ""), ledger=":memory:")
         self.assertEqual((r["verdict"], r["reasons"]), ("blocked", ["order.total = 'many' cannot be compared (gt) with 5"]))
+
+    def test_a_claim_cannot_blur_what_is_certainly_wrong(self):
+        with open(os.path.join(ROOT, "contracts", "refund.full.stripe.json")) as f: c = json.load(f)
+        fields = {**dict.fromkeys(c["scope"]), "refund.amount": 5000, "refund.status": "succeeded", "charge.refund_count": 2}
+        for pre in c["preconditions"]: fields[pre["path"]] = pre["value"]
+        claim = {**dict.fromkeys(core.claim_fields(c), "x"), "amount": True}
+        verdict, _, reasons = core.evaluate(c, fields, claim)
+        self.assertEqual(verdict, "fail"); self.assertIn("forbidden charge.refund_count=2", reasons); self.assertTrue(any("cannot be compared" in r for r in reasons), reasons)
+
+    def test_a_value_that_cannot_be_compared_is_read_again(self):
+        c = {**sql.TEMPLATE[0], "settle_window_s": 0, "max_attempts": 3, "postconditions": [{"path": "order.total", "op": "gt", "value": 5}]}
+        reads = iter(["pending", 7])
+        self.assertEqual(check(c, {"order_id": "1", "total": 1}, lambda *_: ({"order.status": "paid", "order.total": next(reads)}, ""), ledger=":memory:")["verdict"], "pass")
 
     def test_a_contract_with_a_source_of_its_own_still_works(self):
         c = {**sql.TEMPLATE[0], "target_system": "mine", "source": "our warehouse", "settle_window_s": 0, "max_attempts": 1, "postconditions": [{"path": "order.status", "op": "eq", "value": "paid"}]}

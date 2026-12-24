@@ -19,7 +19,7 @@ TEMPLATE = ({"id": "order.paid.sql", "version": "1.0.0", "owner": "finance", "ta
              "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3, "scope": ["order.status", "order.total"]},
             {"actor": "finance-agent", "order_id": "o_1", "total": 42.5})
 PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")   # :name, not ::cast
-QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^]]*]""")   # a text or a quoted name (SQLite: also `name` and [name])
+QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`""")   # a text or a quoted name
 TIMEOUT_S = 20
 
 
@@ -55,6 +55,9 @@ def _sqlite(path, query, args):
     end = time.monotonic() + TIMEOUT_S
     db.set_progress_handler(lambda: time.monotonic() > end, 10_000)   # the timeout above is only for locks
     try:
+        try: db.execute("EXPLAIN " + query)
+        except sqlite3.ProgrammingError: pass   # it asks for the claim. In "SELECT 1 AS [:order_id]" the claim is only a name
+        else: raise Blocked("sql: the query does not use the claim")
         cur = db.execute(query, args)
         return [d[0] for d in cur.description], cur.fetchmany(2)
     finally: db.close()

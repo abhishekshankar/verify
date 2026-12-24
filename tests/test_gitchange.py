@@ -188,6 +188,23 @@ class GitChangeTest(unittest.TestCase):
         q = {"args": [], "expect": {"a": True}, "absent": []}
         self.assertIsNone(G.judge(q, {"args": [], "value": {"a": True}})); self.assertIsNotNone(G.judge(q, {"args": [], "value": {"a": 1}}))
 
+    def test_what_a_reader_cannot_see(self):
+        for bad in ("\u3164", "a\u00ad", "a\ufe0f", "\u200b", "\u202e", "\u00a0", "\u2028", "\ue000", "\U000e0101", "\u2800", "\ufffd", "\x00", "\x1b", "a\rb"):
+            self.assertTrue(G.unseen("x = 1 " + bad + "\n"), ascii(bad))
+        for good in ("x = 1\t# plain\n", "caf\u00e9 \u4e2d \U0001f600\n", "a\r\nb\r\n"): self.assertFalse(G.unseen(good), ascii(good))
+
+    def test_a_field_inside_a_list_can_be_judged(self):
+        q = {"args": [1], "at": [0, "route"], "one_of": ["/a"], "absent": []}
+        self.assertIsNone(G.judge(q, {"value": [{"route": "/a"}], "args": [1]}))
+        for v in ([], {}, [{"route": "/b"}], [{}], None): self.assertTrue(G.judge(q, {"value": v, "args": [1]}))
+
+    def test_a_command_that_never_answers_is_inconclusive(self):
+        f, old = self.f, dict(self.f.cfg)
+        try:
+            f.cfg.update(published=["sleep", "20"], publishedSeconds=1); f.save()
+            v = f.check(f.documents(self.good), "slow"); self.assertEqual(v["result"], "INCONCLUSIVE", v); self.assertIn("did not answer in time", str(v["reasons"]))
+        finally: f.cfg = old; f.save()
+
     def test_no_answer_is_inconclusive(self):
         def slow(_): raise Blocked("the box ran out of time")
         box = LocalBox(); box.before = slow

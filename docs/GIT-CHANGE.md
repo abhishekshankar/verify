@@ -18,10 +18,11 @@ verify engineering read  <ledger.db> <candidate sha256>
 3. The candidate has the base as its only parent, and changes exactly the authorized files. Links, submodules and changed file rights fail.
 4. Protected files (tests, settings, package lists) are unchanged. The package's own program reads the changed files, without running them, and names what
    they use now and did not use before: system access, dynamic code, foreign imports, ways to notice the examiner, silenced checks. Any of these fails, and so
-   do characters that a reader of the diff cannot see. Code that fails up to here is never run.
+   do control, format, private and other characters that show nothing. Letters that only look like other letters are not refused. Code that fails up to here is never run.
 5. In closed containers: every test the base has must be there and pass; none may be skipped. The added tests must pass, and fail on the old code. The project's own commands must succeed.
    A run that reports success and then ends with an error fails. A test that runs out of time says nothing about the code: INCONCLUSIVE.
 6. Verify's own examples, fixed and random, are asked in the box and judged outside it. They must also show the problem on the old code.
+   The package's program that asks them can set wires: Gut's names every dangerous thing the code reaches for while it answers, however the name was put together, and allows no change to what is built in.
 
 The full evidence, also of a blocked check, is kept beside the ledger under its own hash. `read` gives PASS or FAIL only while the evidence, the contract
 and the whole chain of the ledger are complete and unchanged.
@@ -33,6 +34,7 @@ A folder with `package.json`, `contract.json`, `behaviour.json`, a program that 
 
 ## Limits
 
+- Verify checks what its package asks, not every sentence of the assignment. A criterion about words, such as "a comment says what this covers", is for the person who decides.
 - The search for new ways out is a list of names, not a proof. Changed code shares a process with the tests and the examples that call it. Code that finds another way to
   notice that it is being examined can behave well there and badly elsewhere. The answer to that is a person who reads the diff before deciding; Verify keeps it complete and visible.
 - The ledger shows changes and missing entries, but cannot prevent someone with write access to it from forging a new one. Keep the verdict's `ledgerHead` elsewhere too.

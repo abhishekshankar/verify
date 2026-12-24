@@ -10,7 +10,7 @@ that hash, so a changed verifier is not the authorized verifier.
 
 Expected answers never enter a container: a container gets the questions, and the answers are compared out here.
 """
-import collections, contextlib, fcntl, fnmatch, hashlib, io, json, os, random, re, shutil, subprocess, tarfile, tempfile, threading, uuid
+import collections, contextlib, fcntl, fnmatch, hashlib, io, json, os, random, re, shutil, subprocess, tarfile, tempfile, threading, unicodedata, uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,8 +22,14 @@ ASSIGNMENT, CANDIDATE, VERDICT = "codeandmatter.engineering-assignment/1", "mace
 RESULT = {"pass": "PASS", "fail": "FAIL"}                    # everything else is INCONCLUSIVE
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_OUTPUT = 32 * 1024 * 1024
-# Characters that a reader of the diff does not see, or that make tools call the file binary.
-UNSEEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffd]")
+# Letters and marks that show nothing although Unicode does not call them invisible, and the sign for broken text.
+BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\ufffd\U000e0100-\U000e01ef]")
+
+
+def unseen(t):
+    """Whether a text holds characters that a reader of the diff does not see, or that make tools call the file binary: control, format,
+    private and unassigned characters, line separators, blanks other than the plain one, a carriage return on its own."""
+    return bool(BLANK.search(t)) or any(c not in " \t\n" and unicodedata.category(c)[0] in "CZ" for c in t.replace("\r\n", "\n"))
 
 
 # ---------------- documents ----------------
@@ -63,10 +69,16 @@ def load_package(package):
 
 
 # ---------------- git: a repository of our own ----------------
+def _run(cmd, **k):
+    """A command that gives no answer in time says nothing about the code."""
+    try: return subprocess.run(cmd, capture_output=True, **k)
+    except subprocess.TimeoutExpired: raise Blocked(f"{cmd[0]} did not answer in time") from None
+
+
 def _git(repo, *a, data=None):
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(repo), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
            "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", "LC_ALL": "C"}
-    return subprocess.run(["git", "-C", str(repo), *a], input=data, capture_output=True, env=env, timeout=300)
+    return _run(["git", "-C", str(repo), *a], input=data, env=env, timeout=300)
 
 
 def _out(repo, *a):
@@ -193,7 +205,7 @@ def judge(q, a):
     if not isinstance(a, dict) or "value" not in a: return "no answer" + (": " + str(a.get("error"))[:120] if isinstance(a, dict) else "")
     if not same(a.get("args"), q["args"]) and not q.get("may_change_input"): return "changed its input"
     v = a["value"]
-    for k in q.get("at", []): v = v.get(k) if isinstance(v, dict) else None
+    for k in q.get("at", []): v = v.get(k) if isinstance(v, dict) else v[k] if isinstance(v, list) and isinstance(k, int) and k < len(v) else None
     if "expect" in q and not same(v, q["expect"]): return f"gave {json.dumps(v)[:160]}"
     if "one_of" in q and not any(same(v, x) for x in q["one_of"]): return f"gave {json.dumps(v)[:160]}"
     shown = json.dumps([a["value"], a.get("output", "")])
@@ -237,7 +249,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             f["documents_ok"] = _documents(claim)
         except (KeyError, TypeError, ValueError, AttributeError): pass
         if not (f["documents_ok"] and f["package_ok"] and f["authorization_current"]): return
-        with tempfile.TemporaryDirectory(prefix="verify-") as t:
+        with tempfile.TemporaryDirectory(prefix="verify-", ignore_cleanup_errors=True) as t:
             repo = Path(t)
             gone = fetch(repo, source, [base, rev])
             if base in gone: raise Blocked("the base revision does not exist in the source repository")
@@ -250,7 +262,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             if not f["capabilities_added"]: run(b, repo, e, base, rev, f, raw)      # code that is out of bounds is read, never run
 
     def scope(repo, e, c, base, rev, f, raw):
-        pub = subprocess.run([x.format(repository=e["repository"]["name"], base=base) for x in cfg["published"]], capture_output=True, text=True, timeout=60)
+        pub = _run([x.format(repository=e["repository"]["name"], base=base) for x in cfg["published"]], text=True, timeout=cfg.get("publishedSeconds", 120))
         if pub.returncode: raise Blocked("cannot ask the public repository about the base revision")
         f["base_published"] = pub.stdout.strip() == base
         f["parent_ok"] = _out(repo, "rev-list", "--parents", "-n", "1", rev).decode().split()[1:] == [base]
@@ -276,7 +288,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
         The package's own program reads the text of the files, next to the unchanged project. Nothing of the candidate is run."""
         files = [{"path": x["path"], "old": text(repo, base, x["path"]), "new": text(repo, rev, x["path"])} for x in raw["changes"] if x["change"] != "delete"]
         say = lambda t: (t or b"").decode(errors="replace")
-        raw["capabilities"] = [f"{x['path']}: holds characters a reader cannot see" for x in files if UNSEEN.search(say(x["new"]))]
+        raw["capabilities"] = [f"{x['path']}: holds characters a reader cannot see" for x in files if unseen(say(x["new"]))]
         code, out = b(tree(repo, base, extra=ask(cfg["reach"]["file"], "files.json", [dict(x, old=say(x["old"]), new=say(x["new"])) for x in files])),
                       cfg["box"]["prepare"] + "\n" + cfg["reach"]["run"])
         try: got = json.loads(out)

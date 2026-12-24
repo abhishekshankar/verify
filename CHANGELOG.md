@@ -5,8 +5,10 @@
 - Contracts and `verify init` for Salesforce cases, Jira issues, Google Sheets cells and a SQL order. Tested against a local web server, SQLite and PostgreSQL; no live run against Salesforce, Jira or Google yet
 - MCP server: `VERIFY_CONTRACTS_DIR` limits contracts to one folder. `rest` and `sql` contracts are refused without it, because the calling agent must not decide what is read
 - A claim with `null` in a field the contract uses is refused: it would equal an empty field in the system and pass
-- Numbers given as text are compared exactly (`9007199254740993` is not `9007199254740992`), and two times with a zone as moments
-- A comparison that makes no sense (text against a number) gives `blocked` instead of an error; `preconditions` and `forbidden` may be left out
+- Fixed: `gt` and `lt` on two texts compared letters, so the amount `"100.00"` was `lt "20.00"` and passed. Numbers given as text are now compared as numbers, exactly (`9007199254740993` is not `9007199254740992`), and times as times
+- `blocked` instead of a guess or an error: `gt` and `lt` on anything but two numbers or two times of one kind; a time with a zone against one without; `true` against `1`; two texts that are one number written differently (`"7"`, `"007"`)
+- MCP server: `VERIFY_LEDGER` fixes the ledger, so the calling agent cannot choose it
+- A check without `value` is refused, except for `exists`; `preconditions` and `forbidden` may be left out
 ## 0.4.3 (2026-11-08)
 - Comparisons treat a numeric string as a number when the other side is a number (`"749.95"` == `749.95`). A correct Shopify refund claim sent with the amount as text failed live.
 

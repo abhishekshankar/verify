@@ -6,14 +6,14 @@ Try the general readers first: they need no code.
 ```json
 "subject_present": "issue.exists",
 "source": {
-  "url": "https://{env:JIRA_VERIFY_HOST}/rest/api/3/issue/{issue}?fields=status",
+  "url": "https://{env:JIRA_VERIFY_HOST}/rest/api/3/issue/{issue}?fields=status,labels,duedate",
   "auth": {"env": "JIRA_VERIFY_TOKEN", "scheme": "Basic"},
-  "fields": {"issue.exists": "", "issue.key": "/key", "issue.status": "/fields/status/name", "issue.labels": "/fields/labels#"},
-  "optional": ["issue.labels"]
+  "fields": {"issue.exists": "", "issue.key": "/key", "issue.status": "/fields/status/name", "issue.labels": "/fields/labels#", "issue.due": "/fields/duedate"},
+  "optional": ["issue.due"]
 }
 ```
 - `url`: always `https://{env:SYSTEM_VERIFY_HOST}/path`. Whoever runs Verify sets the host, never the contract or the claim. (`http://` works for `localhost` only.)
-- `{issue}` is a claim field, percent-encoded. In the path it may not hold `/`, `\` or `%`; after the `?` only letters, digits and `_ . @ : + , ! -`, because a query can hold a language of its own (SOQL, JQL). Anything else gives `blocked`.
+- `{issue}` is a claim field, percent-encoded. In the path it may not hold `/`, `\` or `%`; after the `?` only letters, digits and `_ . @ + -`, and it must start with a letter, a digit or `_`, because a query can hold a language of its own (SOQL, JQL, `status:paid`, `-77`). Anything else gives `blocked`.
 - `auth`: a variable of the same system as the host: `JIRA_VERIFY_TOKEN` goes to `JIRA_VERIFY_HOST` and nowhere else. `scheme` is `Bearer` (default) or `Basic` (the variable holds `user:token`); or name a `header`, such as `X-Api-Key`, instead.
 - `fields`: every scope path with its JSON Pointer. `""` is true when there was an answer; the postconditions must check something in it. A final `#` counts a list.
 - Check the record's own id too when the API gives it (`"issue.key" eq "{issue}"`), above all when you read a list: some APIs ignore a filter they do not know and answer with other records.
@@ -26,8 +26,9 @@ Try the general readers first: they need no code.
 "source": {"dsn_env": "SHOP_VERIFY_DSN", "query": "SELECT status AS \"order.status\", total AS \"order.total\" FROM orders WHERE id = :order_id"}
 ```
 - `SHOP_VERIFY_DSN` is `sqlite:///relative.db`, `sqlite:////absolute.db` or `postgresql://…` (needs `pip install 'verify-outcomes[postgres]'`).
-- One `SELECT`, without comments; its column names are the scope paths. `:order_id` is a claim field, always bound. No row: `not_observed`. Two rows: `blocked`. It is stopped after 20 seconds.
-- Times with a zone are read in UTC.
+- One `SELECT`, without comments; its column names are the scope paths. `:order_id` is a claim field, always bound. No row: `not_observed`. Two rows: `blocked`. It is stopped after 20 seconds, or after the role's own `statement_timeout`.
+- A decimal with more digits than a JSON number can hold, such as an average, is kept as text. Round it in the query: `round(avg(hours), 2)`.
+- SQLite finds the number 1 for the claims `"1"`, `" 1"` and `"01"`. PostgreSQL does not.
 - The connection is read-only, but a function called in a query can still act. Use a database role that can only read.
 
 Variables named in a contract must have `VERIFY` in their name: use a credential the acting agent does not have.

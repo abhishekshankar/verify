@@ -6,6 +6,7 @@
 Tools: verify_check, verify_validate. Credentials come from the same env vars as `verify check`.
 The agent names the contract. With VERIFY_CONTRACTS_DIR set, only contracts in that folder are used. The rest and sql
 readers need it: their contracts say what is read, and the agent whose work is checked must not decide that.
+VERIFY_LEDGER sets the ledger; the agent's own choice then counts for nothing.
 """
 import json, os, sys
 from . import __version__, contract
@@ -45,7 +46,7 @@ def call_tool(name, args, reader_for=None):
             reader = reader_for(c)
         except SystemExit as e:              # cli.reader_for exits on missing env; report, don't die
             return {"error": str(e.code)}, True
-        return check(c, args["claim"], reader, ledger=args.get("ledger") or "verify.db"), False
+        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db"), False
     raise KeyError(name)
 
 

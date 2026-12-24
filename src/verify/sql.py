@@ -19,7 +19,7 @@ TEMPLATE = ({"id": "order.paid.sql", "version": "1.0.0", "owner": "finance", "ta
              "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3, "scope": ["order.status", "order.total"]},
             {"actor": "finance-agent", "order_id": "o_1", "total": 42.5})
 PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")   # :name, not ::cast
-QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*\"""")   # a text or a quoted name
+QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|`[^`]*`|\[[^]]*]""")   # a text or a quoted name (SQLite: also `name` and [name])
 TIMEOUT_S = 20
 
 
@@ -41,9 +41,9 @@ def problems(c):
 
 def _plain(v):
     if isinstance(v, decimal.Decimal) and v.is_finite():
-        v = int(v) if v == v.to_integral_value() else float(v) if decimal.Decimal(str(float(v))) == v else str(v)   # no digit lost
+        v = int(v) if v.adjusted() < 100 and v == v.to_integral_value() else float(v) if decimal.Decimal(str(float(v))) == v else str(v)   # no digit lost
     if v is None or isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)): return v
-    if isinstance(v, datetime.datetime) and v.tzinfo: v = v.astimezone(datetime.timezone.utc)   # not the session's zone
+    if isinstance(v, datetime.time) and v.tzinfo: raise Blocked("sql: a time with a zone but no date cannot be compared")
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)): return v.isoformat()
     if isinstance(v, uuid.UUID): return str(v)
     raise Blocked(f"sql: a column holds a {type(v).__name__}, which cannot be compared")
@@ -64,7 +64,7 @@ def _postgres(dsn, query, args):
     import psycopg
     with psycopg.connect(dsn, connect_timeout=TIMEOUT_S) as db:   # no options= here: it would replace the operator's own (search_path, role)
         db.read_only = True
-        db.execute(f"SET LOCAL statement_timeout = {TIMEOUT_S * 1000}")
+        if db.execute("SHOW statement_timeout").fetchone()[0] == "0": db.execute(f"SET LOCAL statement_timeout = {TIMEOUT_S * 1000}")
         cur = db.execute(PARAM.sub(r"%(\1)s", query.replace("%", "%%")), args)
         return [d.name for d in cur.description], cur.fetchmany(2)
 

@@ -24,7 +24,7 @@ A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value`
 | `op` | True when |
 |---|---|
 | `eq` / `ne` | observed equals / differs |
-| `gt` / `lt` | observed is present and greater / less |
+| `gt` / `lt` | observed is present and greater / less. Both must be numbers (also as text), or times of one kind |
 | `exists` | observed is not null |
 
 ## Verdict order
@@ -41,7 +41,7 @@ A readback that can't happen raises `Blocked` → `blocked`, retried with backof
 - Conversation closed: `contracts/conversation.closed_with_reply.intercom.json`. State `closed`, at least one admin or bot comment; not snoozed.
 - Shopify refund: `contracts/refund.issued.shopify.json`. Claimed refund on the order, transactions sum to the claimed amount, all `REFUND`/`SUCCESS`; never more than one refund on the order.
 
-- Salesforce case closed: `contracts/case.closed.salesforce.json`. Jira issue in a done status: `contracts/issue.done.jira.json`. Google Sheets cell holds the claimed value: `contracts/cell.updated.googlesheets.json`. SQL order paid: `contracts/order.paid.sql.json`.
+- Salesforce case closed: `contracts/case.closed.salesforce.json`. Jira issue in a done status: `contracts/issue.done.jira.json` ("Won't do" is a done status too; add a check on `issue.status` if it must not count). Google Sheets cell holds the claimed value: `contracts/cell.updated.googlesheets.json` (put your spreadsheet's id in place of `SPREADSHEET_ID`; `GOOGLE_VERIFY_HOST` is `sheets.googleapis.com`). SQL order paid: `contracts/order.paid.sql.json`.
 
 Start one with `verify init stripe|zendesk|hubspot|intercom|shopify|salesforce|jira|googlesheets|sql`.
 

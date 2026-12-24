@@ -21,6 +21,7 @@ def validate(c):
         for i, chk in enumerate(c.get(group, [])):
             where = f"{group}[{i}]"
             if chk.get("op") not in OPS: errs.append(f"{where}: unknown op {chk.get('op')!r}")
+            if "value" not in chk and chk.get("op") != "exists": errs.append(f"{where}: value is missing")
             if chk.get("path") not in scope: errs.append(f"{where}: path {chk.get('path')!r} not in scope")
     sp = c.get("subject_present")
     if sp and sp not in scope: errs.append(f"subject_present {sp!r} not in scope")

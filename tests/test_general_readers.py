@@ -84,7 +84,7 @@ class Rest(unittest.TestCase):
     def test_a_claim_cannot_speak_the_query_language_of_the_system(self):
         c = case_contract(url="http://{env:SALESFORCE_VERIFY_HOST}/query?q=SELECT+Status+FROM+Case+WHERE+Id='{case}'")
         Server.seen.clear()
-        for bad in ("x' OR Id != '", "a b", "a&b", "a=b", "a%27", "a)"): self.assertEqual(self.run_case(bad, c)["verdict"], "blocked", bad)
+        for bad in ("x' OR Id != '", "a b", "a&b", "a=b", "a%27", "a)", "-77", "+77", "status:paid", "1,2", "!a", "a*"): self.assertEqual(self.run_case(bad, c)["verdict"], "blocked", bad)
         self.assertEqual(Server.seen, [])
         self.run_case("500-a_b.c@d", c)
         self.assertEqual(Server.seen[0][0], "/query?q=SELECT+Status+FROM+Case+WHERE+Id='500-a_b.c%40d'")
@@ -101,6 +101,9 @@ class Rest(unittest.TestCase):
             c = case_contract(optional=optional, fields={"case.exists": "", "case.is_closed": "/IsClosed", "case.status": "/Nope"})
             c["forbidden"] = [{"path": "case.status", "op": "eq", "value": "Reopened"}]
             self.assertEqual(self.run_case("1", c)["verdict"], want)
+
+    def test_a_proxy_never_sees_a_request_to_this_machine(self):
+        with mock.patch.dict(os.environ, {"http_proxy": "http://127.0.0.1:1", "no_proxy": "", "NO_PROXY": ""}): self.assertEqual(self.run_case("1")["verdict"], "pass")
 
     def test_a_slow_and_an_endless_answer_are_cut_off(self):
         with mock.patch.object(rest, "DEADLINE_S", 0.5):
@@ -216,17 +219,19 @@ class Sql(unittest.TestCase):
         self.assertLess(time.monotonic() - start, 10)
 
     def test_values_keep_their_digits_and_their_moment(self):
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, time as clock, timedelta, timezone
         from decimal import Decimal
-        self.assertEqual([sql._plain(Decimal(x)) for x in ("42.50", "7.00", "12345678901234567.89")], [42.5, 7, "12345678901234567.89"])
-        self.assertEqual(sql._plain(datetime(2026, 1, 1, 1, tzinfo=timezone(timedelta(hours=2)))), "2025-12-31T23:00:00+00:00")
+        self.assertEqual([sql._plain(Decimal(x)) for x in ("42.50", "7.00", "12345678901234567.89", "1e5000")], [42.5, 7, "12345678901234567.89", "1E+5000"])
+        west = timezone(timedelta(hours=-5))
+        self.assertEqual(sql._plain(datetime(9999, 12, 31, 23, 59, 59, tzinfo=west)), "9999-12-31T23:59:59-05:00")
+        with self.assertRaises(core.Blocked): sql._plain(clock(10, tzinfo=west))
 
     def test_bad_contracts_are_refused(self):
         good = sql.TEMPLATE[0]
         fine = "SELECT status AS \"order.status\", total AS \"order.total\" FROM orders WHERE status <> 'void;--' AND id = :order_id AND status <> 'it''s'"
         self.assertEqual(contract.validate({**good, "source": {**good["source"], "query": fine}}), [])
         self.assertEqual(contract.validate(good), [])
-        for change, why in (({"query": "DELETE FROM orders WHERE id = :order_id"}, "SELECT"), ({"query": "SELECT 1 WHERE :a = 1; DROP TABLE x"}, "one statement"), ({"query": "SELECT 1"}, "claim field"), ({"query": "SELECT ':x' WHERE :a = 1"}, "literal"), ({"query": "SELECT 1 -- :order_id"}, "comments"), ({"query": "SELECT 1 /* :order_id */"}, "comments"), ({"query": "SELECT \":order_id\" FROM orders"}, "literal"), ({"dsn_env": "DATABASE_URL"}, "VERIFY in its name"), ({"dsn": "x"}, "unknown field")):
+        for change, why in (({"query": "DELETE FROM orders WHERE id = :order_id"}, "SELECT"), ({"query": "SELECT 1 WHERE :a = 1; DROP TABLE x"}, "one statement"), ({"query": "SELECT 1"}, "claim field"), ({"query": "SELECT ':x' WHERE :a = 1"}, "literal"), ({"query": "SELECT 1 -- :order_id"}, "comments"), ({"query": "SELECT 1 /* :order_id */"}, "comments"), ({"query": "SELECT \":order_id\" FROM orders"}, "literal"), ({"query": "SELECT 1 AS [:order_id]"}, "literal"), ({"query": "SELECT 1 AS `:order_id`"}, "literal"), ({"dsn_env": "DATABASE_URL"}, "VERIFY in its name"), ({"dsn": "x"}, "unknown field")):
             errs = contract.validate({**good, "source": {**good["source"], **change}})
             self.assertTrue(any(why in e for e in errs), (change, errs))
 
@@ -246,22 +251,43 @@ class Sql(unittest.TestCase):
             start = time.monotonic()
             with mock.patch.object(sql, "TIMEOUT_S", 1), self.assertRaises(psycopg.errors.QueryCanceled): sql._postgres(dsn, "SELECT pg_sleep(30)", {})
             self.assertLess(time.monotonic() - start, 10)
+            url = lambda options: "postgresql:///?" + urlencode({**psycopg.conninfo.conninfo_to_dict(dsn), "options": options}, quote_via=quote)
+            with self.assertRaises(psycopg.errors.QueryCanceled): sql._postgres(url("-c statement_timeout=300"), "SELECT pg_sleep(8)", {})   # a stricter limit of the operator stays
+            c = {**sql.TEMPLATE[0], "scope": ["avg"], "subject_present": "avg", "postconditions": [{"path": "avg", "op": "lt", "value": "4"}], "source": {**sql.TEMPLATE[0]["source"], "query": "SELECT avg(x) AS avg FROM (VALUES (30), (30), (40)) v(x) WHERE :order_id <> ''"}}
+            self.assertEqual(self.verdicts(dsn, c)["o1"], "fail")   # 33.3333333333333333 is not under 4
             # the operator's own options stay: here the search_path that says which orders table is meant
             db.execute("DROP SCHEMA IF EXISTS verify_other CASCADE"); db.execute("CREATE SCHEMA verify_other"); db.execute("CREATE TABLE verify_other.orders(id text, status text, total numeric)")
-            url = "postgresql:///?" + urlencode({**psycopg.conninfo.conninfo_to_dict(dsn), "options": "-c search_path=verify_other"}, quote_via=quote)
-            self.assertEqual(self.verdicts(url)["o1"], "not_observed")
+            self.assertEqual(self.verdicts(url("-c search_path=verify_other"))["o1"], "not_observed")
             db.execute("DROP SCHEMA verify_other CASCADE"); db.execute("DROP TABLE orders")
 
 
 class Core(unittest.TestCase):
-    def test_numbers_and_times_are_compared_exactly(self):
-        eq = core.OPS["eq"]
-        for a, b, want in ((9007199254740993, "9007199254740992", False), (749.95, "749.95", True), ("7", 7, True), (1, "nan", False), (1, "x", False),
-                           ("2026-01-01T00:00:00Z", "2026-01-01T02:00:00+02:00", True), ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00", False), ("2026-01-01", "2026-01-01", True)): self.assertIs(eq(a, b), want, (a, b))
+    def test_numbers_and_times_are_compared_as_such_or_not_at_all(self):
+        def op(name, a, b):
+            try: return core.OPS[name](a, b)
+            except TypeError: return "block"
+        late, early = "2026-12-24T19:00:00", "2026-12-24T15:00:00"
+        for name, a, b, want in (("eq", 9007199254740993, "9007199254740992", False), ("eq", 749.95, "749.95", True), ("eq", "7", 7, True), ("eq", 1, "x", False), ("eq", "1_000", 1000, False), ("eq", float("nan"), 1, False),
+                                 # two texts: letters would put 33 before 4
+                                 ("lt", "33.3333333333333333", "4", False), ("lt", "100.00", "20.00", False), ("gt", "33.3333333333333333", "4", True), ("gt", "b", "a", "block"), ("gt", "many", 5, "block"),
+                                 ("eq", "007", "007", True), ("eq", "007", "7", "block"), ("ne", "100.0", "100.00", "block"), ("eq", "7", "8", False),
+                                 # times: as moments, as times without a zone, or as dates; never mixed
+                                 ("eq", "2026-01-01T00:00:00Z", "2026-01-01T02:00:00+02:00", True), ("eq", "2026-01-01T00:00:00.000+0000", "2026-01-01 00:00Z", True), ("eq", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00", "block"),
+                                 ("gt", late, "2026-12-24 20:00:00", False), ("gt", late + "Z", early, "block"), ("ne", late + "Z", late, "block"), ("lt", late + ".000+0000", "2026-12-24T23:00:00Z", True), ("gt", late, "2026-12-24", "block"),
+                                 ("gt", "2026-01-02", "2026-01-01", True), ("gt", "10:00:00+05:30", "09:00:00+00:00", "block"), ("gt", "9999-12-31T23:59:59-05:00", late + "Z", True), ("eq", "2026-13-01T00:00", "2026-13-01T00:00", True),
+                                 ("gt", late + ".5Z", late + ".25Z", True), ("eq", late + ".5Z", late + "Z", False), ("gt", float("inf"), 5, "block"),
+                                 ("eq", True, 1, "block"), ("ne", False, 0, "block"), ("eq", True, True, True), ("eq", None, "x", False), ("gt", None, 5, False), ("gt", 5, None, "block")): self.assertEqual(op(name, a, b), want, (name, a, b))
+
+    def test_a_check_needs_a_value_except_exists(self):
+        c = {**sql.TEMPLATE[0], "postconditions": [{"path": "order.total", "op": "exists"}], "settle_window_s": 0, "max_attempts": 1}
+        self.assertEqual(contract.validate(c), [])
+        self.assertEqual(check(c, {"order_id": "1"}, lambda *_: ({"order.status": "paid", "order.total": 1}, ""), ledger=":memory:")["verdict"], "pass")
+        self.assertIn("postconditions[0]: value is missing", contract.validate({**c, "postconditions": [{"path": "order.total", "op": "eq"}]}))
 
     def test_a_comparison_that_makes_no_sense_blocks(self):
         c = {**sql.TEMPLATE[0], "settle_window_s": 0, "max_attempts": 1, "postconditions": [{"path": "order.total", "op": "gt", "value": 5}]}
-        self.assertEqual(check(c, {"order_id": "1", "total": 1}, lambda *_: ({"order.status": "paid", "order.total": "many"}, ""), ledger=":memory:")["verdict"], "blocked")
+        r = check(c, {"order_id": "1", "total": 1}, lambda *_: ({"order.status": "paid", "order.total": "many"}, ""), ledger=":memory:")
+        self.assertEqual((r["verdict"], r["reasons"]), ("blocked", ["order.total = 'many' cannot be compared (gt) with 5"]))
 
     def test_a_contract_with_a_source_of_its_own_still_works(self):
         c = {**sql.TEMPLATE[0], "target_system": "mine", "source": "our warehouse", "settle_window_s": 0, "max_attempts": 1, "postconditions": [{"path": "order.status", "op": "eq", "value": "paid"}]}
@@ -286,6 +312,16 @@ class Mcp(unittest.TestCase):
         self.assertIn("VERIFY_CONTRACTS_DIR", self.call(good, **dsn)[0]["error"])
         self.assertEqual(self.call(good, VERIFY_CONTRACTS_DIR=home, **dsn)[0]["verdict"], "pass")
         for p in (bad, os.path.join(home, "link.json"), os.path.join(home, "..", os.path.basename(other), "c.json")): self.assertEqual(self.call(p, VERIFY_CONTRACTS_DIR=home, **dsn), ({"error": "the contract is not in VERIFY_CONTRACTS_DIR"}, True))
+
+
+    def test_the_operator_can_fix_the_ledger(self):
+        home = tempfile.mkdtemp(); path, shop, own = os.path.join(home, "c.json"), Sql.sqlite(Sql()), os.path.join(home, "own.db")
+        with open(path, "w") as f: json.dump({**sql.TEMPLATE[0], "settle_window_s": 0, "max_attempts": 1}, f)
+        env = {"SHOP_VERIFY_DSN": f"sqlite:///{shop}", "VERIFY_CONTRACTS_DIR": home, "VERIFY_LEDGER": own}
+        with mock.patch.dict(os.environ, env): r, _ = mcp_server.call_tool("verify_check", {"contract_path": path, "claim": {"order_id": "o1", "total": 42.5}, "ledger": shop})
+        self.assertEqual(r["verdict"], "pass")
+        count = lambda p: sqlite3.connect(p).execute("SELECT count(*) FROM sqlite_master WHERE name = 'verdict'").fetchone()[0]
+        self.assertEqual([count(shop), count(own)], [0, 1])
 
 
 class Shipped(unittest.TestCase):

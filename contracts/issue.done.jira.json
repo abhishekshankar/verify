@@ -13,12 +13,18 @@
     },
     "fields": {
       "issue.exists": "",
+      "issue.key": "/key",
       "issue.status": "/fields/status/name",
       "issue.category": "/fields/status/statusCategory/key"
     }
   },
   "preconditions": [],
   "postconditions": [
+    {
+      "path": "issue.key",
+      "op": "eq",
+      "value": "{issue}"
+    },
     {
       "path": "issue.category",
       "op": "eq",
@@ -31,6 +37,7 @@
   "max_attempts": 3,
   "scope": [
     "issue.exists",
+    "issue.key",
     "issue.status",
     "issue.category"
   ]

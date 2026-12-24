@@ -52,7 +52,7 @@ Start one with `verify init stripe|zendesk|hubspot|intercom|shopify|salesforce|j
 - `required_level` outside L1–L4
 - `max_attempts` < 1, or a negative `settle_window_s`
 - `subject_present` not in scope
-- A `source` that is not https, lets a claim choose the host, names a variable without `VERIFY`, or does not cover the scope
+- A `source` whose host is not `{env:SYSTEM_VERIFY_HOST}`, whose credential belongs to another system, that does not name the record with a claim field, has only optional fields, or does not cover the scope
 
 ## Mistakes it can't catch
 - **Checking what the agent wrote, not the effect.** For example, checking the ticket comment instead of the ticket status.

@@ -54,7 +54,8 @@ ZENDESK_SUBDOMAIN=... ZENDESK_AGENT_OAUTH=... ZENDESK_VERIFY_TOKEN=... verify de
 No adapter for your system? Describe the readback in the contract: a URL and JSON paths (`"target_system": "rest"`), or one `SELECT` (`"target_system": "sql"`, SQLite and PostgreSQL). Start from a ready-made one:
 ```bash
 verify init salesforce      # or jira, googlesheets, sql
-JIRA_VERIFY_HOST=acme.atlassian.net JIRA_VERIFY_TOKEN=me@acme.example:api-token verify check contracts/issue.done.jira.json claim.jira.json
+JIRA_VERIFY_HOST=acme.atlassian.net JIRA_VERIFY_TOKEN=me@acme.example:api-token \
+  verify check contracts/issue.done.jira.json claim.jira.json
 ```
 Details and limits: `docs/ADAPTERS.md`.
 

@@ -9,7 +9,7 @@ One SELECT that returns one row for the record. The column names are the scope p
 always bound, never pasted. No row: the record is absent. Two rows: blocked, because the contract does not say which.
 The connection is read-only, but use a database role that can only read, and that the acting agent does not have.
 """
-import datetime, decimal, json, math, os, re, sqlite3, uuid
+import datetime, decimal, json, math, os, re, sqlite3, time, uuid
 from .core import Blocked
 from .rest import ENV_NAME
 
@@ -19,6 +19,7 @@ TEMPLATE = ({"id": "order.paid.sql", "version": "1.0.0", "owner": "finance", "ta
              "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3, "scope": ["order.status", "order.total"]},
             {"actor": "finance-agent", "order_id": "o_1", "total": 42.5})
 PARAM = re.compile(r"(?<![:\w]):([A-Za-z_]\w*)")   # :name, not ::cast
+QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*\"""")   # a text or a quoted name
 TIMEOUT_S = 20
 
 
@@ -29,15 +30,20 @@ def problems(c):
     if not ENV_NAME.match(str(s.get("dsn_env", ""))): errs.append("source.dsn_env must be an environment variable with VERIFY in its name")
     q = s.get("query")
     if not isinstance(q, str) or not re.match(r"\s*(SELECT|WITH)\b", q, re.I): errs.append("source.query must be one SELECT")
-    elif ";" in q.rstrip().rstrip(";"): errs.append("source.query must be one statement")
-    elif re.search(r"'[^']*:[A-Za-z_][^']*'", q): errs.append("source.query: write a text that has :name in it as a claim field, not as a literal")
-    elif not PARAM.search(q): errs.append("source.query must name the record with a claim field, such as :order_id")
+    else:
+        bare = QUOTED.sub("''", q)
+        if ";" in bare.rstrip().rstrip(";"): errs.append("source.query must be one statement")
+        elif "--" in bare or "/*" in bare: errs.append("source.query must not hold comments: they can hide the claim field")
+        elif any(map(PARAM.search, QUOTED.findall(q))): errs.append("source.query: write a text that has :name in it as a claim field, not as a literal")
+        elif not PARAM.search(bare): errs.append("source.query must name the record with a claim field, such as :order_id")
     return errs
 
 
 def _plain(v):
-    if isinstance(v, decimal.Decimal) and v.is_finite(): v = int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, decimal.Decimal) and v.is_finite():
+        v = int(v) if v == v.to_integral_value() else float(v) if decimal.Decimal(str(float(v))) == v else str(v)   # no digit lost
     if v is None or isinstance(v, (bool, int, str)) or (isinstance(v, float) and math.isfinite(v)): return v
+    if isinstance(v, datetime.datetime) and v.tzinfo: v = v.astimezone(datetime.timezone.utc)   # not the session's zone
     if isinstance(v, (datetime.datetime, datetime.date, datetime.time)): return v.isoformat()
     if isinstance(v, uuid.UUID): return str(v)
     raise Blocked(f"sql: a column holds a {type(v).__name__}, which cannot be compared")
@@ -46,6 +52,8 @@ def _plain(v):
 def _sqlite(path, query, args):
     from urllib.parse import quote
     db = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=TIMEOUT_S)
+    end = time.monotonic() + TIMEOUT_S
+    db.set_progress_handler(lambda: time.monotonic() > end, 10_000)   # the timeout above is only for locks
     try:
         cur = db.execute(query, args)
         return [d[0] for d in cur.description], cur.fetchmany(2)
@@ -54,8 +62,9 @@ def _sqlite(path, query, args):
 
 def _postgres(dsn, query, args):
     import psycopg
-    with psycopg.connect(dsn, connect_timeout=TIMEOUT_S, options=f"-c statement_timeout={TIMEOUT_S * 1000} -c default_transaction_read_only=on") as db:
+    with psycopg.connect(dsn, connect_timeout=TIMEOUT_S) as db:   # no options= here: it would replace the operator's own (search_path, role)
         db.read_only = True
+        db.execute(f"SET LOCAL statement_timeout = {TIMEOUT_S * 1000}")
         cur = db.execute(PARAM.sub(r"%(\1)s", query.replace("%", "%%")), args)
         return [d.name for d in cur.description], cur.fetchmany(2)
 
@@ -74,7 +83,7 @@ def make_reader(contract, env=os.environ):
 
     def reader(_unused, claim):
         args = {n: claim[n] for n in names}
-        if any(not isinstance(v, (str, int, float)) for v in args.values()): raise Blocked("sql: a claim field in the query must be text or a number")
+        if any(isinstance(v, bool) or not isinstance(v, (str, int, float)) for v in args.values()): raise Blocked("sql: a claim field in the query must be text or a number")
         try: columns, rows = run(where, s["query"], args)
         except Blocked: raise
         except Exception as e: raise Blocked(f"sql: the query failed ({type(e).__name__})")   # the message can hold data or the host

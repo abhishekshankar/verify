@@ -3,15 +3,15 @@
   "version": "1.0.0",
   "owner": "operations",
   "target_system": "rest",
-  "subject_ref": "cell:{sheet}/{cell}",
-  "subject_present": "cell.readable",
+  "subject_ref": "cell:{cell}",
+  "subject_present": "cell.range",
   "source": {
-    "url": "https://sheets.googleapis.com/v4/spreadsheets/{sheet}/values/{cell}",
+    "url": "https://{env:GOOGLE_VERIFY_HOST}/v4/spreadsheets/SPREADSHEET_ID/values/{cell}?valueRenderOption=UNFORMATTED_VALUE",
     "auth": {
       "env": "GOOGLE_VERIFY_TOKEN"
     },
     "fields": {
-      "cell.readable": "",
+      "cell.range": "/range",
       "cell.value": "/values/0/0"
     },
     "optional": [
@@ -31,7 +31,7 @@
   "settle_window_s": 1.0,
   "max_attempts": 3,
   "scope": [
-    "cell.readable",
+    "cell.range",
     "cell.value"
   ]
 }

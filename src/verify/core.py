@@ -1,6 +1,7 @@
 """Verify core: contracts -> independent readback -> 5 verdicts -> hash-chained ledger."""
 import sqlite3, json, hashlib, re, time, uuid
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 def now(): return datetime.now(timezone.utc).isoformat()
 
@@ -10,14 +11,23 @@ class Blocked(Exception):
         super().__init__(msg); self.retry_after = retry_after
 
 # ---------------- evaluation ----------------
+def _when(s):
+    """An ISO time with a zone as a moment; anything else is None."""
+    if not isinstance(s, str) or not re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d", s): return None
+    try: d = datetime.fromisoformat(re.sub(r"Z$", "+00:00", s))
+    except ValueError: return None
+    return d if d.tzinfo else None
+
 def _num(a, b):
-    """Money arrives as text from many APIs and agents ("749.95"): if one side is a number, read the other as one too."""
+    """Money arrives as text from many APIs and agents ("749.95"): if one side is a number, read the other as one too,
+    exactly: 9007199254740993 is not 9007199254740992. Two times with a zone are compared as moments, not as text."""
     isnum = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
-    try:
-        if isnum(a) and isinstance(b, str): return a, float(b)
-        if isnum(b) and isinstance(a, str): return float(a), b
-    except ValueError: pass
-    return a, b
+    if (isnum(a) and isinstance(b, str)) or (isnum(b) and isinstance(a, str)):
+        try: x, y = Decimal(str(a)), Decimal(str(b))
+        except InvalidOperation: return a, b
+        return (x, y) if x.is_finite() and y.is_finite() else (a, b)
+    x, y = _when(a), _when(b)
+    return (x, y) if x and y else (a, b)
 
 OPS = {"eq": lambda a, b: (lambda x, y: x == y)(*_num(a, b)), "ne": lambda a, b: (lambda x, y: x != y)(*_num(a, b)),
        "gt": lambda a, b: a is not None and (lambda x, y: x > y)(*_num(a, b)),
@@ -31,12 +41,12 @@ def evaluate(contract, fields, claim):
     """Returns (verdict, level, reasons). Unknown fails closed."""
     def run(checks): return [(c, fields.get(c["path"]), OPS[c["op"]](fields.get(c["path"]), resolve(c["value"], claim)))
                              for c in checks]
-    pre = run(contract["preconditions"])
+    pre = run(contract.get("preconditions", []))
     if not all(ok for *_, ok in pre):
         return "inapplicable", "L0", [f"precondition {c['path']}={got!r}" for c, got, ok in pre if not ok]
     if fields.get(contract.get("subject_present", "refund.amount")) in (None, False):   # subject record absent
         return "not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"]
-    bad = [f"forbidden {c['path']}={got!r}" for c, got, hit in run(contract["forbidden"]) if hit]
+    bad = [f"forbidden {c['path']}={got!r}" for c, got, hit in run(contract.get("forbidden", [])) if hit]
     bad += [f"{c['path']} = {got!r}, expected {c['op']} {resolve(c['value'], claim)!r}"
             for c, got, ok in run(contract["postconditions"]) if not ok]
     return ("fail", "L2", bad) if bad else ("pass", contract["required_level"], [])
@@ -200,7 +210,8 @@ def claim_fields(contract):
         for c in contract.get(g, []):
             v = c.get("value")
             if isinstance(v, str) and v.startswith("{") and v.endswith("}"): need.add(v[1:-1])
-    source = contract.get("source") or {}                      # rest: {name} in the url; sql: :name in the query
+    if contract.get("target_system") not in ("rest", "sql"): return need
+    source = contract["source"]                                # rest: {name} in the url; sql: :name in the query
     need |= set(re.findall(r"\{(\w+)\}", source.get("url", ""))) | set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", source.get("query", "")))
     return need
 
@@ -217,7 +228,10 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
     count as drift: publish the change under a NEW version. Stored contracts are never retroactively
     corrected or rewritten."""
     missing = sorted(claim_fields(contract) - set(claim))
+    missing += sorted(k for k in claim_fields(contract) & set(claim) if claim[k] is None)   # null would equal an empty field
     if missing: raise BadClaim(f"claim is missing {', '.join(missing)} (needed by contract {contract['id']})")   # before any ledger write
+    try: json.dumps(claim, ensure_ascii=False).encode()
+    except UnicodeEncodeError: raise BadClaim("claim holds text that is not valid Unicode")
     body = json.dumps(contract, sort_keys=True)
     body_hash = hashlib.sha256(body.encode()).hexdigest()
     # Contract registration, run insertion and the first event are ONE atomic unit (local DB steps only, no IO).
@@ -255,7 +269,8 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
             verdict, level, reasons = "blocked", "L0", [str(e)]
             continue
         ledger.event(run_id, "readback_observed", fields, evidence=raw)
-        verdict, level, reasons = evaluate(contract, fields, claim)
+        try: verdict, level, reasons = evaluate(contract, fields, claim)
+        except TypeError: verdict, level, reasons = "blocked", "L0", ["a value cannot be compared with the one the contract asks for"]
         if verdict != "not_observed": break                    # retry only missing evidence
     # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.
     # If a caller transaction is active at this point, a savepoint limits rollback on terminal failure.

@@ -11,6 +11,8 @@ Tools:
 
 Use absolute paths for contracts and the ledger. Give the server read-only keys only; the agent must not hold them.
 
+`rest` and `sql` contracts say what is read, so they are used only from the folder named in `VERIFY_CONTRACTS_DIR`. Set it, and make that folder read-only for the agent. When it is set, contracts for the other systems must be in it too.
+
 Offline self-test: `PYTHONPATH=src python3 -m verify.mcp_server --selftest`
 
 ## Claude Code

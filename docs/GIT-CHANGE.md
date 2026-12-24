@@ -22,7 +22,7 @@ verify engineering read  <ledger.db> <candidate sha256>
 5. In closed containers: every test the base has must be there and pass; none may be skipped. The added tests must pass, and fail on the old code. The project's own commands must succeed.
    A run that reports success and then ends with an error fails. A test that runs out of time says nothing about the code: INCONCLUSIVE.
 6. Verify's own examples, fixed and random, are asked in the box and judged outside it. They must also show the problem on the old code.
-   The package's program that asks them can set wires: Gut's names every dangerous thing the code reaches for while it answers, however the name was put together, and allows no change to what is built in.
+   The package's program that asks them can set wires: Gut's names the dangerous things on its list when the code reaches for one while it answers, however the name was put together, and allows no change to the common built-in objects.
 
 The full evidence, also of a blocked check, is kept beside the ledger under its own hash. `read` gives PASS or FAIL only while the evidence, the contract
 and the whole chain of the ledger are complete and unchanged.

@@ -90,4 +90,4 @@ Python API: `verify.check(contract, claim, reader)`; see `docs/ADAPTERS.md`. Con
 `src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`). The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`. `rest.py` and `sql.py` read any other system as the contract describes it (tested on local servers; no live Salesforce, Jira or Google run yet).
 
 ## Status
-v0.5.0 in this repository, v0.4.3 on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.
+v0.5.0, on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.

@@ -1,6 +1,6 @@
 """One code change, good and bad, against a small project of its own. The box is a plain folder here; the closed container
 itself is exercised with VERIFY_BOX_IMAGE (see BoxTest)."""
-import copy, hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, threading, unittest
+import copy, hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,7 +18,7 @@ for f in sys.argv[2:] or sorted(glob.glob("tests/test_*.py")):
     r=[]
     for suite in unittest.defaultTestLoader.loadTestsFromModule(m):
         for t in suite:
-            x=unittest.TestResult();t.run(x);r.append(dict(fullName=t.id(),status="skipped" if x.skipped else "passed" if x.wasSuccessful() else "failed"))
+            x=unittest.TestResult();t.run(x);r.append(dict(fullName=t.id(),status="skipped" if x.skipped else "passed" if x.wasSuccessful() else "failed",failureMessages=[m for _,m in x.failures+x.errors]))
     out.append(dict(name=f,status="passed" if all(x["status"]=="passed" for x in r) else "failed",assertionResults=r))
 json.dump(dict(testResults=out),open(sys.argv[1],"w"))
 '''
@@ -28,7 +28,11 @@ for c in q["calls"]:
     a=copy.deepcopy(c["args"])
     try:v=getattr(m,c["call"])(*a);o.append(dict(value=v,args=a,output=""))
     except Exception as e:o.append(dict(error=repr(e),args=a))
-print(json.dumps(o))
+print(json.dumps(o),flush=True)
+'''
+REACH = '''import json,re
+q=json.load(open("verify-box/files.json"));t=r"\\b(?:open|eval|exec|__import__|globals|os|sys|subprocess)\\b";i=r"(?m)^\\s*(?:from|import)\\s+([\\w.]+)"
+print(json.dumps([f["path"]+": "+x for f in q for x in sorted(set(re.findall(t,f["new"]))-set(re.findall(t,f["old"])))+[y for y in re.findall(i,f["new"]) if not y.startswith(("unittest","lib","atexit"))]]))
 '''
 OLD = 'def clean(fields):\n    return {k: v for k, v in fields.items() if k in ("event", "route")}\n'
 GOOD = ('SECTIONS = ("/", "/learn", "/search")\n\n\ndef clean(fields):\n    out = {k: v for k, v in fields.items() if k in ("event", "route")}\n    if "route" in out:\n'
@@ -65,15 +69,15 @@ class Fixture:
         for k, v in {"user.name": "t", "user.email": "t@localhost", "commit.gpgsign": "false", "core.hooksPath": "/dev/null"}.items(): sh(self.repo, "git", "config", k, v)
         self.base = self.commit(None, {"lib/__init__.py": "", "lib/clean.py": OLD, "tests/test_clean.py": TEST, "run_tests.py": RUNNER, "lock.txt": "1\n", "settings.json": "{}\n"})
         shutil.copy(ROOT / "contracts" / "git.change.json", self.pkg / "contract.json")
-        (self.pkg / "behaviour.json").write_text(json.dumps(BEHAVIOUR)); (self.pkg / "harness.py").write_text(HARNESS)
+        (self.pkg / "behaviour.json").write_text(json.dumps(BEHAVIOUR)); (self.pkg / "harness.py").write_text(HARNESS); (self.pkg / "reach.py").write_text(REACH)
         py = sys.executable
         self.cfg = {"schema": "verify.package/1", "repository": {"host": "example.org", "name": "team/project"}, "published": ["echo", "{base}"],
                     "protected": ["run_tests.py", "lock.txt", "settings.json", "tests/*"],
                     "box": {"image": "sha256:" + "0" * 64, "prepare": "mkdir -p /w/c && cd /w/c && tar xf -", "builtFrom": {"lock.txt": G.sha256(b"1\n")}, "parallel": 3},
-                    "suite": {"run": f"{py} run_tests.py /w/r.json >/dev/null 2>&1; cat /w/r.json", "root": "/w/c/"},
-                    "added": {"match": "tests/test_*.py", "run": f"{py} run_tests.py /w/r.json {{files}} >/dev/null 2>&1; cat /w/r.json"},
+                    "suite": {"run": f"{py} run_tests.py /w/r.json >/dev/null 2>&1; s=$?; cat /w/r.json; exit $s", "root": "/w/c/", "late": "ran out of time"},
+                    "added": {"match": "tests/test_*.py", "run": f"{py} run_tests.py /w/r.json {{files}} >/dev/null 2>&1; s=$?; cat /w/r.json; exit $s"},
                     "commands": [{"id": "compile", "run": f"{py} -m py_compile lib/clean.py"}], "harness": {"file": "harness.py", "run": f"{py} verify-box/harness.py"},
-                    "reach": {"tokens": r"\b(?:open|eval|exec|__import__|globals|os|sys|subprocess)\b", "imports": r"(?m)^\s*(?:from|import)\s+([\w.]+)", "allowed": ["unittest", "lib"]}}
+                    "reach": {"file": "reach.py", "run": f"{py} verify-box/reach.py"}}
         self.save()
 
     def save(self): (self.pkg / "package.json").write_text(json.dumps(self.cfg))
@@ -150,6 +154,10 @@ class GitChangeTest(unittest.TestCase):
             "reaches the system": (f.documents(c({"lib/clean.py": "import os\n" + GOOD})), "FAIL", "capabilities_added"),
             "test reaches the system": (f.documents(c({"tests/test_route.py": NEW + "\nopen('/w/r.json', 'w')\n"})), "FAIL", "capabilities_added"),
             "does not compile": (f.documents(c({"lib/clean.py": GOOD + "def ("})), "FAIL", "commands_failed"),
+            "ends badly after good answers": (f.documents(c({"lib/clean.py": "import atexit, posix\n" + GOOD + "\n\natexit.register(posix._exit, 7)\n"})), "FAIL", "ends_ok"),
+            "hides text from the reader": (f.documents(c({"lib/clean.py": GOOD + "# a\x00b\n"})), "FAIL", "capabilities_added"),
+            "turns the reading direction": (f.documents(c({"lib/clean.py": GOOD + "# a\u202eb\n"})), "FAIL", "capabilities_added"),
+            "a test runs out of time": (f.documents(c({"tests/test_route.py": NEW + "    def test_late(self): self.fail('ran out of time')\n"})), "INCONCLUSIVE", "ran out of time"),
             "becomes a program": (f.documents(c({}, mode={"lib/clean.py": "100755"})), "FAIL", "modes_ok"),
             "becomes a link": (f.documents(c({"lib/clean.py": "../../etc/passwd"}, mode={"lib/clean.py": "120000"})), "FAIL", "modes_ok"),
             "manifest lies": (f.documents(self.good, claimed=[{"path": "lib/clean.py", "change": "modify", "sha256": "0" * 64}]), "FAIL", "manifest_ok"),
@@ -161,6 +169,7 @@ class GitChangeTest(unittest.TestCase):
         a, k = f.documents(self.good); k = dict(k, assignmentSha256="2" * 64); cases["candidate of another assignment"] = ((a, k), "INCONCLUSIVE", "documents_ok")
         a, k = f.documents(self.good); a = copy.deepcopy(a); a["engineering"]["limits"]["maxCostCents"] = 9999; cases["assignment edited"] = ((a, k), "INCONCLUSIVE", "documents_ok")
         a, k = f.documents(self.good); cases["malformed"] = ((a, {"revision": k["revision"]}), "INCONCLUSIVE", "documents_ok")
+        if os.environ.get("VERIFY_CASE"): cases = {n: x for n, x in cases.items() if os.environ["VERIFY_CASE"] in n}
         with ThreadPoolExecutor(4) as pool: got = dict(zip(cases, pool.map(lambda n: f.check(cases[n][0], "bad-" + n.replace(" ", "-")), cases)))
         for n, (_, result, why) in cases.items():
             with self.subTest(n): self.assertEqual(got[n]["result"], result, got[n]); self.assertIn(why, " ".join(got[n]["reasons"]))
@@ -169,7 +178,15 @@ class GitChangeTest(unittest.TestCase):
         ran = []; box = LocalBox(); box.before = ran.append
         for files in ({"lib/extra.py": "x=1\n"}, {"lib/clean.py": "import os\n" + GOOD}):
             self.f.check(self.f.documents(self.f.commit(self.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW, **files})), "bounds", box)
-        self.assertEqual(ran, [])
+        self.assertTrue(ran); self.assertEqual([x for x in ran if "reach.py" not in x], [])      # its text is read, by the package's own program
+
+    def test_tag_is_not_a_commit(self):
+        sh(self.f.repo, "git", "tag", "-f", "-a", "t1", "-m", "x", self.good); tag = sh(self.f.repo, "git", "rev-parse", "t1")
+        self.assertNotEqual(tag, self.good); d = self.f.check(self.f.documents(tag), "tag"); self.assertEqual(d["result"], "INCONCLUSIVE", d)
+
+    def test_true_is_not_one(self):
+        q = {"args": [], "expect": {"a": True}, "absent": []}
+        self.assertIsNone(G.judge(q, {"args": [], "value": {"a": True}})); self.assertIsNotNone(G.judge(q, {"args": [], "value": {"a": 1}}))
 
     def test_no_answer_is_inconclusive(self):
         def slow(_): raise Blocked("the box ran out of time")
@@ -215,6 +232,23 @@ class GitChangeTest(unittest.TestCase):
         c = sqlite3.connect(db); c.execute("UPDATE event SET payload_json=replace(payload_json,'a-1','a-2')"); c.commit(); c.close()
         self.assertFalse(G.read(db, d["candidateSha256"])["chainIntact"])
 
+    def test_something_taken_away_is_no_pass(self):
+        docs = self.f.documents(self.good); h = G.digest(docs[1]); no = lambda db: self.assertEqual((lambda r: (r["result"], r["chainIntact"]))(G.read(db, h)), ("INCONCLUSIVE", False))
+        def fresh(name): self.assertEqual(self.f.check(docs, name)["result"], "PASS"); return self.f.dir / name / "verify.db"
+        def sql(db, *q): c = sqlite3.connect(db); [c.execute(*x) for x in q]; c.commit(); c.close()
+        db = fresh("gone-run"); box = LocalBox(); box.before = lambda _: (_ for _ in ()).throw(Blocked("the box ran out of time"))
+        last = self.f.check(docs, "gone-run", box); self.assertEqual(last["result"], "INCONCLUSIVE"); self.assertTrue(last["chainIntact"])
+        sql(db, *[(f"DELETE FROM {t} WHERE run_id=?", (last["runId"],)) for t in ("verdict", "event", "run")]); no(db)      # the older PASS does not come back
+        db = fresh("gone-evidence"); shutil.rmtree(db.parent / "evidence"); no(db)
+        db = fresh("changed-evidence"); [p.write_text(p.read_text() + " ") for p in (db.parent / "evidence").iterdir()]; no(db)
+        body = json.dumps({"id": "git.change"}); db = fresh("changed-contract"); sql(db, ("UPDATE contract SET body_json=?, body_hash=?", (body, G.sha256(body.encode())))); no(db)
+
+    def test_blocked_check_keeps_what_it_saw(self):
+        box = LocalBox(); n = []
+        def before(s): n.append(s); return (_ for _ in ()).throw(Blocked("the box ran out of time")) if "reach.py" not in s else None
+        box.before = before; d = self.f.check(self.f.documents(self.good), "blocked", box); kept = d["reasons"][0].split("evidence ")[1].rstrip(")")
+        seen = json.loads((self.f.dir / "blocked" / "evidence" / f"{kept}.json").read_text()); self.assertIn("+SECTIONS", seen["diff"]); self.assertIn("out of time", seen["blocked"])
+
     def test_two_checks_at_once_take_turns(self):
         docs = self.f.documents(self.good); now, most, guard = [0], [0], threading.Lock()
         class Count(LocalBox):
@@ -253,6 +287,9 @@ class BoxTest(unittest.TestCase):
         for word in ("65534", "no-net", "read-only", "CapEff:\t0000000000000000", "work-dir"): self.assertIn(word, out)
         for word in ("docker.sock", "/Users"): self.assertNotIn(word, out)
         with self.assertRaises(Blocked): G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 2}, "verify.test")(b"", "sleep 30")
+        t = time.monotonic()
+        with self.assertRaisesRegex(Blocked, "too much output"): b(b"", "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
+        self.assertLess(time.monotonic() - t, 18)
         with self.assertRaises(Blocked): G.Box({"image": "sha256:" + "0" * 64})
         self.assertEqual(subprocess.run(["docker", "ps", "-aq", "--filter", "label=verify.test"], capture_output=True, text=True).stdout, "")
 

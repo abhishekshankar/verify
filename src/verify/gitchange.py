@@ -10,7 +10,7 @@ that hash, so a changed verifier is not the authorized verifier.
 
 Expected answers never enter a container: a container gets the questions, and the answers are compared out here.
 """
-import collections, contextlib, fcntl, fnmatch, hashlib, io, json, os, random, re, shutil, subprocess, tarfile, tempfile, uuid
+import collections, contextlib, fcntl, fnmatch, hashlib, io, json, os, random, re, shutil, subprocess, tarfile, tempfile, threading, uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +22,8 @@ ASSIGNMENT, CANDIDATE, VERDICT = "codeandmatter.engineering-assignment/1", "mace
 RESULT = {"pass": "PASS", "fail": "FAIL"}                    # everything else is INCONCLUSIVE
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_OUTPUT = 32 * 1024 * 1024
+# Characters that a reader of the diff does not see, or that make tools call the file binary.
+UNSEEN = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ufffd]")
 
 
 # ---------------- documents ----------------
@@ -51,6 +53,9 @@ def package_sha256(package):
     return digest(files)
 
 
+def contract_sha256(c): return sha256(json.dumps(c, sort_keys=True).encode())      # as core.verify registers it
+
+
 def load_package(package):
     p = Path(package)
     c = _contract.load(str(p / "contract.json"))
@@ -77,7 +82,7 @@ def fetch(repo, source, commits):
     gone = []
     for c in commits:
         _git(repo, "-c", "protocol.version=2", "-c", "fetch.fsckObjects=true", "fetch", "-q", "--no-tags", "--no-write-fetch-head", source, c)
-        if _git(repo, "cat-file", "-e", c + "^{commit}").returncode: gone.append(c)
+        if _git(repo, "cat-file", "-t", c).stdout.strip() != b"commit": gone.append(c)      # a tag that points to a commit is not that commit
     return gone
 
 
@@ -132,21 +137,27 @@ class Box:
                "--security-opt", "no-new-privileges", "--user", "65534:65534", "--pids-limit", str(c.get("pids", 512)), "--memory", c.get("memory", "3g"),
                "--cpus", str(c.get("cpus", 2)), "--log-driver", "none", "--tmpfs", "/w:rw,exec,size=1g,mode=1777", "--tmpfs", "/tmp:rw,size=256m,mode=1777",
                "-e", "HOME=/w", "-e", "CI=1", "--entrypoint", "sh", c["image"], "-c", script]
-        with tempfile.TemporaryFile() as out:
+        late = threading.Event()
+        with tempfile.TemporaryFile() as given:
+            given.write(tar); given.seek(0)
+            p = subprocess.Popen(cmd, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            clock = threading.Timer(c.get("seconds", 240), lambda: (late.set(), p.kill()))
+            clock.start()
             try:
-                p = subprocess.run(cmd, input=tar, stdout=out, stderr=subprocess.DEVNULL, timeout=c.get("seconds", 240))
-            except subprocess.TimeoutExpired:
-                raise Blocked("the box ran out of time")
+                out = p.stdout.read(MAX_OUTPUT + 1)      # never holds more than this, however much the box writes
+                if len(out) <= MAX_OUTPUT: p.wait()
             finally:
+                clock.cancel(); p.kill(); p.stdout.close(); p.wait()
                 subprocess.run(["docker", "rm", "-f", name], capture_output=True)
-            if p.returncode in (125, 126, 127, 137): raise Blocked(f"the box could not run or was stopped (exit {p.returncode})")
-            if out.tell() > MAX_OUTPUT: raise Blocked("the box gave too much output")
-            out.seek(0)
-            return p.returncode, out.read()
+        if late.is_set(): raise Blocked("the box ran out of time")
+        if len(out) > MAX_OUTPUT: raise Blocked("the box gave too much output")
+        if p.returncode in (125, 126, 127, 137): raise Blocked(f"the box could not run or was stopped (exit {p.returncode})")
+        return p.returncode, out
 
 
-def report(raw, root):
-    """Test names and results from a Vitest or Jest JSON report: a multiset, so a test that ran twice before must run twice."""
+def report(raw, root, late=None):
+    """Test names and results from a Vitest or Jest JSON report: a multiset, so a test that ran twice before must run twice.
+    `late` is how this test runner words "out of time": that says nothing about the code, so it blocks."""
     try: d = json.loads(raw)
     except ValueError: return None
     if not isinstance(d, dict) or not isinstance(d.get("testResults"), list): return None
@@ -154,6 +165,8 @@ def report(raw, root):
     for f in d["testResults"]:
         name = str(f.get("name", "")).removeprefix(root)
         if f.get("status") != "passed" and not f.get("assertionResults"): got[(name, "", "failed")] += 1
+        said = [str(f.get("message", "")), *(str(m) for t in f.get("assertionResults") or [] for m in t.get("failureMessages") or [])]
+        if late and any(re.search(late, m) for m in said): raise Blocked(f"a test ran out of time in {name}")
         for t in f.get("assertionResults") or []: got[(name, str(t.get("fullName", "")), str(t.get("status", "")))] += 1
     return got
 
@@ -172,14 +185,17 @@ def questions(behaviour, seed):
     return q
 
 
+def same(a, b): return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)      # unlike ==, this tells true from 1
+
+
 def judge(q, a):
     """None when the answer is right, else what is wrong."""
     if not isinstance(a, dict) or "value" not in a: return "no answer" + (": " + str(a.get("error"))[:120] if isinstance(a, dict) else "")
-    if a.get("args") != q["args"] and not q.get("may_change_input"): return "changed its input"
+    if not same(a.get("args"), q["args"]) and not q.get("may_change_input"): return "changed its input"
     v = a["value"]
     for k in q.get("at", []): v = v.get(k) if isinstance(v, dict) else None
-    if "expect" in q and (v != q["expect"] or type(v) is not type(q["expect"])): return f"gave {json.dumps(v)[:160]}"
-    if "one_of" in q and v not in q["one_of"]: return f"gave {json.dumps(v)[:160]}"
+    if "expect" in q and not same(v, q["expect"]): return f"gave {json.dumps(v)[:160]}"
+    if "one_of" in q and not any(same(v, x) for x in q["one_of"]): return f"gave {json.dumps(v)[:160]}"
     shown = json.dumps([a["value"], a.get("output", "")])
     return next((f"let {m!r} through" for m in q["absent"] if m in shown), None)
 
@@ -199,8 +215,15 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
     cfg, _, behaviour, name = load_package(package)
 
     def reader(_, claim):
-        a, c = claim["assignment"], claim["candidate"]
         f, raw = {}, {"package": claim["packageSha256"]}
+        try: look(claim, f, raw)
+        except Blocked as e:      # the reason alone would not tell what was seen until then
+            raw["blocked"] = str(e)
+            raise Blocked(f"{e} (evidence {sha256(keep(f, raw).encode())})") from None
+        return f, keep(f, raw)
+
+    def look(claim, f, raw):
+        a, c = claim["assignment"], claim["candidate"]
         f["documents_ok"] = False
         try:
             e = a["engineering"]
@@ -213,18 +236,18 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             [(x["path"] + x["change"], x["sha256"]) for x in c["files"]], [x["path"] + x["change"] for x in e["files"]]
             f["documents_ok"] = _documents(claim)
         except (KeyError, TypeError, ValueError, AttributeError): pass
-        if not f["documents_ok"]: return done(f, raw)
-        if not (f["package_ok"] and f["authorization_current"]): return done(f, raw)
+        if not (f["documents_ok"] and f["package_ok"] and f["authorization_current"]): return
         with tempfile.TemporaryDirectory(prefix="verify-") as t:
             repo = Path(t)
             gone = fetch(repo, source, [base, rev])
             if base in gone: raise Blocked("the base revision does not exist in the source repository")
             f["revision_found"] = rev not in gone
-            if gone: return done(f, raw)
+            if gone: return
             scope(repo, e, c, base, rev, f, raw)
-            if f["parent_ok"] and f["modes_ok"] and not f["files_unexpected"] and not f["files_missing"] and f["integrity_ok"] and not f["capabilities_added"]:
-                run(repo, e, base, rev, f, raw)      # code that is out of bounds is not run at all
-        return done(f, raw)
+            if not (f["parent_ok"] and f["modes_ok"] and not f["files_unexpected"] and not f["files_missing"] and f["integrity_ok"]): return
+            b = box or Box(cfg["box"], label)
+            reach(b, repo, base, rev, f, raw)
+            if not f["capabilities_added"]: run(b, repo, e, base, rev, f, raw)      # code that is out of bounds is read, never run
 
     def scope(repo, e, c, base, rev, f, raw):
         pub = subprocess.run([x.format(repository=e["repository"]["name"], base=base) for x in cfg["published"]], capture_output=True, text=True, timeout=60)
@@ -242,38 +265,49 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
         built = {p: sha256(text(repo, base, p) or b"") for p in cfg["box"]["builtFrom"]}
         if built != cfg["box"]["builtFrom"]: raise Blocked("the container image was built for other package files than this base has")
         f["integrity_ok"] = not raw["protected_changed"]
-        raw["capabilities"] = [y for x in got if x["change"] != "delete" for y in reach(x["path"], text(repo, base, x["path"]), text(repo, rev, x["path"]))]
+        raw["diff"] = _out(repo, "diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames", base, rev).decode(errors="replace")
+
+    def ask(file, name, body):
+        """The extra files for one question to the box: a program of this package and its input. Expected answers are never among them."""
+        return {"verify-box/" + file: (Path(package) / file).read_bytes(), "verify-box/" + name: json.dumps(body).encode()}
+
+    def reach(b, repo, base, rev, f, raw):
+        """What the changed files use now and did not use before: ways out, ways to notice the examiner, silenced checks, foreign imports.
+        The package's own program reads the text of the files, next to the unchanged project. Nothing of the candidate is run."""
+        files = [{"path": x["path"], "old": text(repo, base, x["path"]), "new": text(repo, rev, x["path"])} for x in raw["changes"] if x["change"] != "delete"]
+        say = lambda t: (t or b"").decode(errors="replace")
+        raw["capabilities"] = [f"{x['path']}: holds characters a reader cannot see" for x in files if UNSEEN.search(say(x["new"]))]
+        code, out = b(tree(repo, base, extra=ask(cfg["reach"]["file"], "files.json", [dict(x, old=say(x["old"]), new=say(x["new"])) for x in files])),
+                      cfg["box"]["prepare"] + "\n" + cfg["reach"]["run"])
+        try: got = json.loads(out)
+        except ValueError: got = None
+        if code or not isinstance(got, list) or not all(isinstance(x, str) for x in got): raise Blocked("the changed files could not be read in the box")
+        raw["capabilities"] += got
         f["capabilities_added"] = len(raw["capabilities"])
-        raw["diff"] = _out(repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", base, rev).decode(errors="replace")
 
-    def reach(path, old, new):
-        """New ways out of the file: system access, dynamic code, or an import that is neither the project's own nor allowed."""
-        old, new, r = (old or b"").decode(errors="replace"), (new or b"").decode(errors="replace"), cfg["reach"]
-        tok = lambda s: set(re.findall(r["tokens"], s))
-        imp = lambda s: {x for y in re.findall(r["imports"], s) for x in ([y] if isinstance(y, str) else y) if x}
-        return [f"{path}: {x}" for x in sorted(tok(new) - tok(old))] + [f"{path}: imports {x}" for x in sorted(imp(new) - imp(old)) if not x.startswith(tuple(r["allowed"]))]
-
-    def run(repo, e, base, rev, f, raw):
-        b = box or Box(cfg["box"], label)
+    def run(b, repo, e, base, rev, f, raw):
         added = {x["path"]: text(repo, rev, x["path"]) for x in e["files"] if x["change"] == "add" and fnmatch.fnmatchcase(x["path"], cfg["added"]["match"])}
         prep, root = cfg["box"]["prepare"], cfg["suite"]["root"]
         seed = uuid.uuid4().hex
         qs = questions(behaviour, seed)
-        ask = {"verify-box/" + cfg["harness"]["file"]: (Path(package) / cfg["harness"]["file"]).read_bytes(),
-               "verify-box/questions.json": json.dumps({"module": behaviour["module"], "calls": [{"call": q["call"], "args": q["args"]} for q in qs]}).encode()}
+        asked = ask(cfg["harness"]["file"], "questions.json", {"module": behaviour["module"], "calls": [{"call": q["call"], "args": q["args"]} for q in qs]})
         names = " ".join("'%s'" % p for p in sorted(added))
         if any(not re.fullmatch(r"[\w./@+-]+", p) for p in added): raise Blocked("a test file has a name that cannot be run safely")
         jobs = {"suite_base": (tree(repo, base), cfg["suite"]["run"]), "suite": (tree(repo, rev, drop=added), cfg["suite"]["run"]),
-                "answers": (tree(repo, rev, extra=ask), cfg["harness"]["run"]), "answers_base": (tree(repo, base, extra=ask), cfg["harness"]["run"]),
+                "answers": (tree(repo, rev, extra=asked), cfg["harness"]["run"]), "answers_base": (tree(repo, base, extra=asked), cfg["harness"]["run"]),
                 **{"command_" + x["id"]: (tree(repo, rev), x["run"]) for x in cfg["commands"]}}
         if added:
             jobs["added"] = (tree(repo, rev), cfg["added"]["run"].replace("{files}", names))
             jobs["added_base"] = (tree(repo, base, extra=added), cfg["added"]["run"].replace("{files}", names))
         with ThreadPoolExecutor(cfg["box"].get("parallel", 2)) as pool:
             res = {k: p.result() for k, p in {k: pool.submit(b, tar, prep + "\n" + script) for k, (tar, script) in jobs.items()}.items()}
-        rep = {k: report(res[k][1], root) for k in ("suite_base", "suite", "added", "added_base") if k in res}
-        if rep["suite_base"] is None or not rep["suite_base"] or any(s != "passed" for *_, s in rep["suite_base"]):
-            raise Blocked("the base revision does not pass its own tests in the box")
+        raw["exits"] = {k: code for k, (code, _) in res.items()}
+        rep = {k: report(res[k][1], root, cfg["suite"].get("late")) for k in ("suite_base", "suite", "added", "added_base") if k in res}
+        raw["base_failed"] = sorted(map(list, (k for k in rep["suite_base"] or () if k[2] != "passed")))
+        if not rep["suite_base"] or raw["base_failed"] or res["suite_base"][0] or res["answers_base"][0]:
+            raise Blocked("the base revision does not pass its own tests in the box, or cannot be asked there")
+        # A run can write a good report and still end badly, for example by an error that is thrown after the last test.
+        f["ends_ok"] = not any(res[k][0] for k in ("suite", "added", "answers") if k in res)
         need, got = collections.Counter(), rep["suite"] or collections.Counter()
         for (file, test, _), n in rep["suite_base"].items(): need[(file, test)] += n
         seen, by = collections.Counter(), collections.defaultdict(list)
@@ -287,7 +321,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
         A, B = rep.get("added"), rep.get("added_base")
         raw["added"], raw["added_base"] = [sorted([list(k) + [n] for k, n in (x or {}).items()]) for x in (A, B)]
         f["added_tests_ok"] = not added or bool(A) and {k[0] for k in A} == set(added) and all(s == "passed" for *_, s in A)
-        f["added_tests_detect"] = not added or B is None or any(s == "failed" for *_, s in B)
+        f["added_tests_detect"] = not added or bool(B) and any(s == "failed" for *_, s in B)
         raw["commands"] = {x["id"]: {"exit": res["command_" + x["id"]][0], "output": res["command_" + x["id"]][1].decode(errors="replace")[-4000:]} for x in cfg["commands"]}
         f["commands_failed"] = sum(1 for x in raw["commands"].values() if x["exit"])
         ans = {}
@@ -299,7 +333,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
         raw["examples"] = {"seed": seed, "total": len(qs), "wrong": wrong["answers"][:50], "wrong_on_base": len(wrong["answers_base"])}
         f["examples_total"], f["examples_wrong"], f["examples_detect"] = len(qs), len(wrong["answers"]), bool(wrong["answers_base"])
 
-    def done(f, raw):
+    def keep(f, raw):
         """Keep the full evidence under its own hash; the ledger records that hash."""
         body = json.dumps({"facts": f, **raw}, sort_keys=True)
         if evidence:
@@ -308,7 +342,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             tmp = p.with_suffix(".tmp-" + uuid.uuid4().hex[:8])
             with open(tmp, "w") as o: o.write(body); o.flush(); os.fsync(o.fileno())
             os.replace(tmp, p)
-        return f, body
+        return body
     return reader
 
 
@@ -321,7 +355,7 @@ def check(package, source, assignment, candidate, ledger, box=None, actor="imple
         fcntl.flock(lock, fcntl.LOCK_EX)
         c = load_package(package)[1]
         claim = {"actor": actor, "assignment": assignment, "candidate": candidate, "assignmentSha256": digest(assignment), "candidateSha256": digest(candidate),
-                 "revision": str(candidate.get("revision", "")), "packageSha256": package_sha256(package)}
+                 "revision": str(candidate.get("revision", "")), "packageSha256": package_sha256(package), "contractSha256": contract_sha256(c)}
         r = make_reader(package, source, box, ledger.parent / "evidence", "verify.box=" + sha256(str(ledger).encode())[:16])
         led = Ledger(str(ledger))
         with contextlib.closing(led.db): verify(led, None, claim, c, r, actor=actor)
@@ -330,7 +364,8 @@ def check(package, source, assignment, candidate, ledger, box=None, actor="imple
 
 def read(ledger, candidate_sha256):
     """The verdict of the newest run of this candidate, from the record alone. None if there is none, or if the newest run
-    never finished: an older PASS does not speak for a check that was started later and broke off."""
+    never finished: an older PASS does not speak for a check that was started later and broke off. A record from which something
+    was changed or taken away, or whose evidence is gone, gives no PASS and no FAIL."""
     if not Path(ledger).is_file(): return None
     with contextlib.closing(Ledger(str(ledger)).db) as db:
         led = Ledger.__new__(Ledger); led.db = db
@@ -338,11 +373,16 @@ def read(ledger, candidate_sha256):
         for rid, body in db.execute("SELECT run_id, payload_json FROM event WHERE type='action_claimed' ORDER BY seq DESC"):
             claim = json.loads(body)
             if claim.get("candidateSha256") == candidate_sha256: run = rid; break
-        row = run and db.execute("SELECT v.verdict, v.reasons_json, e.hash, e.at, r.contract_id, r.contract_version, c.body_hash, e.payload_json FROM verdict v JOIN event e ON e.seq=v.final_event_seq "
+        row = run and db.execute("SELECT v.verdict, v.reasons_json, e.hash, e.at, r.contract_id, r.contract_version, c.body_hash, e.payload_json, c.body_json FROM verdict v JOIN event e ON e.seq=v.final_event_seq "
                                  "JOIN run r ON r.run_id=v.run_id JOIN contract c ON c.id=r.contract_id AND c.version=r.contract_version WHERE v.run_id=?", (run,)).fetchone()
         if not row: return None
-        v, reasons, head, at, cid, cver, chash, final = row
-        intact = led.verify_chain() and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and digest(claim["candidate"]) == candidate_sha256
+        v, reasons, head, at, cid, cver, chash, final, cbody = row
+        written, there = db.execute("SELECT seq FROM sqlite_sequence WHERE name='event'").fetchone()[0], db.execute("SELECT count(*), max(seq) FROM event").fetchone()
+        proof = [x for x, in db.execute("SELECT evidence_hash FROM event WHERE run_id=? AND type='readback_observed'", (run,))]
+        kept = lambda h: (q := Path(ledger).resolve().parent / "evidence" / f"{h}.json").is_file() and sha256(q.read_bytes()) == h
+        intact = (led.verify_chain() and there == (written, written) and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and
+                  digest(claim["candidate"]) == candidate_sha256 and sha256(cbody.encode()) == chash == claim.get("contractSha256") and
+                  (v == "blocked" or bool(proof) and all(map(kept, proof))))
     return {"schema": VERDICT, "runId": run, "contract": f"{cid}@{cver}", "contractSha256": chash, "packageSha256": claim["packageSha256"],
             "assignmentSha256": claim["assignmentSha256"], "candidateSha256": candidate_sha256, "baseRevision": claim["candidate"].get("baseRevision"),
             "revision": claim["revision"], "result": RESULT.get(v, "INCONCLUSIVE") if intact else "INCONCLUSIVE", "verdict": v, "reasons": json.loads(reasons),

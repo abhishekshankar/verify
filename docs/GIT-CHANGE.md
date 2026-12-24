@@ -16,20 +16,24 @@ verify engineering read  <ledger.db> <candidate sha256>
 1. The assignment and the candidate belong together (hashes), the authorization has not expired, and this verifier is the one it names.
 2. The exact commits are fetched into a repository of Verify's own. The base is also known to the public repository.
 3. The candidate has the base as its only parent, and changes exactly the authorized files. Links, submodules and changed file rights fail.
-4. Protected files (tests, settings, package lists) are unchanged. New ways out of a changed file (system access, dynamic code, foreign imports) fail.
-   Code that fails up to here is never run.
+4. Protected files (tests, settings, package lists) are unchanged. The package's own program reads the changed files, without running them, and names what
+   they use now and did not use before: system access, dynamic code, foreign imports, ways to notice the examiner, silenced checks. Any of these fails, and so
+   do characters that a reader of the diff cannot see. Code that fails up to here is never run.
 5. In closed containers: every test the base has must be there and pass; none may be skipped. The added tests must pass, and fail on the old code. The project's own commands must succeed.
+   A run that reports success and then ends with an error fails. A test that runs out of time says nothing about the code: INCONCLUSIVE.
 6. Verify's own examples, fixed and random, are asked in the box and judged outside it. They must also show the problem on the old code.
 
-The full evidence is kept beside the ledger under its own hash; the ledger records that hash.
+The full evidence, also of a blocked check, is kept beside the ledger under its own hash. `read` gives PASS or FAIL only while the evidence, the contract
+and the whole chain of the ledger are complete and unchanged.
 
 ## The package
 
-A folder with `package.json`, `contract.json`, `behaviour.json` and a harness. Everything about a project is in there; this module knows no project.
+A folder with `package.json`, `contract.json`, `behaviour.json`, a program that reads changed files and one that asks the examples. Everything about a project is in there; this module knows no project.
 `verify engineering hash` covers the package, Verify's own source and the container image. The authorization names that hash.
 
 ## Limits
 
-- The search for "new ways out" is a list of words, not a proof. It is there to stop careless or simple tricks. Changed code shares a process with the tests that import it, so a clever forgery of those tests is conceivable. It cannot forge the examples, and the owner sees the full diff.
-- The ledger shows changes, but cannot prevent someone with write access to it from starting a new one. Keep the verdict's `ledgerHead` elsewhere too.
+- The search for new ways out is a list of names, not a proof. Changed code shares a process with the tests and the examples that call it. Code that finds another way to
+  notice that it is being examined can behave well there and badly elsewhere. The answer to that is a person who reads the diff before deciding; Verify keeps it complete and visible.
+- The ledger shows changes and missing entries, but cannot prevent someone with write access to it from forging a new one. Keep the verdict's `ledgerHead` elsewhere too.
 - The container shares the kernel of Docker's virtual machine. It is isolation for one project's tests, not for hostile software.

@@ -37,14 +37,15 @@ def check(conn, baseline=None):
         if conn.execute("SHOW transaction_read_only").fetchone()[0] != "on":
             raise RuntimeError("transaction is not read-only")
         database = conn.execute("SELECT current_database()").fetchone()[0]
-        counts = {t: conn.execute(f"SELECT count(*) FROM public.{t}").fetchone()[0] for t in TABLES}
+        tables = [t for t in TABLES if t != "reader_key" or conn.execute("SELECT to_regclass('public.reader_key')").fetchone()[0]]      # an older database
+        counts = {t: conn.execute(f"SELECT count(*) FROM public.{t}").fetchone()[0] for t in tables}
 
         enabled = dict(conn.execute("""SELECT t.tgname, t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
             JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND NOT t.tgisinternal""").fetchall())
         for name in TRIGGERS:
             if enabled.get(name) in (None, "D"): bad(None, "append_only_trigger_missing_or_disabled", name)
         if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = 'verify_app'").fetchone():
-            for t in TABLES:
+            for t in tables:
                 for priv in ("UPDATE", "DELETE", "TRUNCATE"):
                     if conn.execute("SELECT has_table_privilege('verify_app', %s, %s)", ("public." + t, priv)).fetchone()[0]:
                         bad(None, "app_role_can_modify", f"{priv} {t}")

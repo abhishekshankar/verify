@@ -34,7 +34,8 @@ A tenant key reads and writes. A reader key (below) opens `GET /v1/engineering-v
   when the verdict row is not what this run's own `verdict_final` event says, when the claimed candidate does not have the requested
   hash, or when the record names no evidence or contract hash.
   The server **cannot** check the evidence files and the body of the contract, because it does not have them, and cannot see that the
-  newest events of a ledger were never sent. `verify engineering publish` checks the first two before it sends.
+  newest events of a ledger were never sent. `verify engineering publish` checks the first two, for every candidate in the ledger,
+  before it sends. `verify push` does not: feed a tenant whose verdicts are read with reader keys with `publish` only.
 
 ## Reader keys
 For a product that reads verdicts and must not be able to write one.
@@ -45,7 +46,7 @@ For a product that reads verdicts and must not be able to write one.
   the key). An unknown, expired or revoked key gets **401**.
 - Postgres: the app role can only look these keys up. Run both commands as the owner role. An existing database gets the table from the
   last block of `schema.postgres.sql`; run only that block (the reason is written there). Until then a `vr_` key answers 503 and
-  everything else works as before. `integrity_check` expects the table.
+  everything else works as before. `integrity_check` works with and without the table.
 
 ## Retention
 `python -m hosted.server purge <tenant> <days>` (default policy 400 days; contract range 30 to 2555) writes a tombstone and

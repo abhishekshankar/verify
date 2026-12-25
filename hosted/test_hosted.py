@@ -181,7 +181,8 @@ class Engineering(unittest.TestCase):
 
     def check(self, n=1, blocked=None, broken_off=False, text="", ledger="ledger.db", **facts):
         """One check of candidate n as verify.gitchange records it, without Git and containers. Returns (ledger, candidate sha256)."""
-        a = {"schema": gitchange.ASSIGNMENT, "assignmentId": f"a-{n}", "objective": text}
+        a = {"schema": gitchange.ASSIGNMENT, "assignmentId": f"a-{n}", "objective": text,
+             "engineering": {"tests": {"verifier": {"contract": f"{self.CONTRACT['id']}@{self.CONTRACT['version']}"}}}}
         c = {"schema": gitchange.CANDIDATE, "assignmentId": f"a-{n}", "assignmentSha256": gitchange.digest(a), "baseRevision": "b" * 40, "revision": f"{n:040x}"}
         claim = {"actor": "implementer", "assignment": a, "candidate": c, "assignmentSha256": gitchange.digest(a), "candidateSha256": gitchange.digest(c),
                  "revision": c["revision"], "packageSha256": "c" * 64, "contractSha256": gitchange.contract_sha256(self.CONTRACT)}
@@ -379,6 +380,19 @@ class Engineering(unittest.TestCase):
                        ((ledger, sha, "--to", "file:///etc"), "key-acme"), ((ledger, sha, "--to", self.base), "key-acme\n"), ((ledger, sha, "--to", self.base), "key acme")):
             code, out, err = self.publish(*a, key=key); self.assertEqual((code, out), (2, ""), a); self.assertNotIn("acme", err)
         unsent()
+
+    def test_publish_sends_nothing_when_another_candidate_is_not_whole(self):
+        ledger, other = self.check(2); (proof,) = os.listdir(os.path.join(self.dir, "evidence")); ledger, sha = self.check(1)
+        with open(os.path.join(self.dir, "evidence", proof), "a") as f: f.write(" ")
+        self.assertEqual((gitchange.read(ledger, other)["chainIntact"], gitchange.read(ledger, sha)["result"]), (False, "PASS"))
+        code, out, err = self.publish(ledger, sha, "--to", self.base); self.assertEqual((code, out), (1, "")); self.assertIn(other, err)
+        self.assertEqual(self.call("GET", "/v1/verify-chain")[1]["events"], 0)
+
+    def test_the_contract_must_be_the_authorized_one(self):
+        ledger, sha = self.check(1)
+        for n, (field, value) in enumerate((("contract_id", "other.contract"), ("contract_version", 9))):
+            self.forged(f"t{n}", ledger, lambda e, runs, v: runs[0].update({field: value}))
+            code, d = self.verdict(sha, f"key-t{n}"); self.assertEqual((code, d["result"], d["chainIntact"]), (200, "INCONCLUSIVE", False))
 
     def test_publish_fails_when_the_server_does_not_say_the_same(self):
         ledger, sha = self.check(1); d = gitchange.read(ledger, sha); self.store.add_reader_key("acme", "decisions", "vr_a")

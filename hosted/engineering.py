@@ -1,7 +1,8 @@
 """The verdict of one engineering candidate from the hosted record: the rules of verify.gitchange.read, as far as a server can check them.
 
 Not on the server, so not checked by it: the evidence files (only that the record names their hashes) and the body of the contract
-(only that the claim names its hash). `verify engineering publish` checks both, where they are, before it sends anything.
+(only that the claim names its hash). `verify engineering publish` checks both, where they are and for every candidate, before it
+sends anything. `verify push` does not: a tenant whose verdicts are read with reader keys is fed with `publish` only.
 A record that lost its newest events, or that never got them, looks like a shorter record: that cannot be seen here either."""
 import json, re
 from verify.gitchange import RESULT, VERDICT, digest
@@ -40,7 +41,9 @@ def verdict(store, tenant, candidate):
     try:
         intact = (whole and said and all(isinstance(claim[k], str) for k in ("packageSha256", "assignmentSha256", "revision")) and
                   [x for x in own if x["type"] in ("action_claimed", "verdict_final")] == [e, final] and
-                  _json(final["payload_json"]) == {"verdict": v, "reasons": reasons} and digest(claim["candidate"]) == candidate and
+                  _json(final["payload_json"]) == {"verdict": v, "reasons": reasons} and
+                  # no hash covers the run row: the contract it names must be the one that was authorized
+                  (v not in RESULT or claim["assignment"]["engineering"]["tests"]["verifier"]["contract"] == f"{cid}@{cver}") and digest(claim["candidate"]) == candidate and
                   bool(HEX.match(claim["contractSha256"])) and (v == "blocked" or bool(proof) and all(HEX.match(h or "") for h in proof)))
     except (KeyError, TypeError, ValueError, RecursionError): intact = False
     c = claim.get("candidate")

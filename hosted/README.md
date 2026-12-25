@@ -33,7 +33,8 @@ and keeps the stored hash plus `payload_sha256`; full recompute applies to event
 as the `verify_retention` DB role. The app role cannot delete anything.
 
 ## Env
-- `VERIFY_EXPORT_KEY`: HMAC key (required). Store in AWS Secrets Manager.
+- `VERIFY_EXPORT_KEY`: HMAC key (required), or `VERIFY_EXPORT_KEY_FILE`, a file that holds it. The live server reads
+  the file: it gets the key from SSM Parameter Store, not from Secrets Manager (`lightsail/README.md`).
 - `VERIFY_DATABASE_URL`: `postgres://...` for RDS, otherwise a SQLite path (default `hosted.db`).
 
 ## Deploying to AWS us-east-2 (original plan, not used)

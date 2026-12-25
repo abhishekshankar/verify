@@ -241,7 +241,7 @@ def later(a):
         if "raw" in o and cannot_keep(o["raw"]): return 2
         return recheck(first, o.get("run"), int(o["days"]) if "days" in o else None, "due" in o, o.get("correction"), o.get("raw"))
     if name == "report":
-        led = Ledger(first)
+        led = whole(Ledger(first))
         if not led.verify_chain(): print(f"# this ledger was changed after it was written: see `verify ledger {first}`", file=sys.stderr)
         if "rows" in o:
             with open(o["rows"], "x", encoding="utf-8") as f: f.writelines(json.dumps(r) + "\n" for r in after.standing(led))
@@ -283,8 +283,15 @@ def main(argv=None):
     except UnicodeDecodeError: why = "a file holds something else than UTF-8 text"
     except sqlite3.DatabaseError as e:
         if not re.search("not a database|unsupported file format|unable to open|readonly database|is locked|malformed|decode to UTF-8|no such column|has no column|columns but", str(e)): raise   # those: damaged, in use, or a database of something else
-        why = f"the ledger: {e}"
+        why = "the ledger: " + str(e).split(" with text ")[0]   # what follows is a stored claim
     print(f"error: {why}", file=sys.stderr); return 2
+
+
+def whole(led):
+    """A page or an index of the file that says something else than the rest can hide a run from a list."""
+    said = led.db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+    if said != "ok": raise sqlite3.DatabaseError(f"malformed: {said}")
+    return led
 
 
 def command(a):
@@ -334,7 +341,7 @@ def command(a):
             bad += bool(errs)
         return 1 if bad else 0
     if a[:1] == ["ledger"] and len(a) == 2:
-        led = Ledger(a[1])
+        led = whole(Ledger(a[1]))
         with led.snapshot():
             for row in led.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json FROM verdict"): print(*row, sep="  ")
             ok = led.chained(); odd = led.changed_rows() if ok else []

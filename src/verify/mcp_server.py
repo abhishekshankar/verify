@@ -30,12 +30,14 @@ TOOLS = [
 
 def call_tool(name, args, reader_for=None):
     """Returns (result_dict, is_error)."""
-    if not isinstance(args.get("contract_path", ""), str): return {"error": "contract_path must be text"}, True   # a number would be a file that is open already
+    if name in ("verify_validate", "verify_check"):
+        path = args["contract_path"]
+        if not (isinstance(path, str) and os.path.isfile(path)): return {"error": "contract_path must be the path of a file"}, True   # 0 or /dev/stdin would be what this server reads
     if name == "verify_validate":
-        with open(args["contract_path"]) as f: errs = contract.validate(json.load(f))
+        errs = contract.validate(contract.read(path))
         return {"valid": not errs, "errors": errs}, False
     if name == "verify_check":
-        path, home = os.path.realpath(args["contract_path"]), os.environ.get("VERIFY_CONTRACTS_DIR")
+        path, home = os.path.realpath(path), os.environ.get("VERIFY_CONTRACTS_DIR")
         if home and os.path.commonpath([os.path.realpath(home), path]) != os.path.realpath(home):
             return {"error": "the contract is not in VERIFY_CONTRACTS_DIR"}, True
         c = contract.load(path)
@@ -56,6 +58,7 @@ def handle(msg, reader_for=None):
     if not isinstance(msg, dict): return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "one JSON object per line"}}
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if mid is None: return None
+    if not isinstance(mid, (str, int, float)): return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "id must be text or a number"}}
     def ok(result): return {"jsonrpc": "2.0", "id": mid, "result": result}
     if method == "initialize":
         return ok({"protocolVersion": PROTOCOL, "capabilities": {"tools": {}},
@@ -76,7 +79,7 @@ def handle(msg, reader_for=None):
 
 
 def serve(inp=sys.stdin, out=sys.stdout, reader_for=None):
-    if hasattr(inp, "reconfigure"): inp.reconfigure(errors="replace")   # a byte that is no UTF-8 spoils its line, not the server
+    if hasattr(inp, "reconfigure"): inp.reconfigure(encoding="utf-8", errors="surrogateescape")   # Windows sets another; and a claim with a byte that is no UTF-8 is refused, not judged with another letter in it
     for line in inp:
         if not line.strip(): continue
         try:

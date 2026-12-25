@@ -729,6 +729,7 @@ class WhatTheEighthReviewFound(Base):
         r = self.go(); as_before_06(self.led)
         for table in ("run", "event", "verdict"): self.led.db.execute(f"UPDATE {table} SET run_id = '12345678'")
         self.led.db.execute("UPDATE run SET subject_ref = 'pay:(1,)'"); self.assertEqual(self.led.changed_rows(), [])
+        self.led.db.execute("DELETE FROM verdict"); self.led.db.execute("DELETE FROM event WHERE type = 'verdict_final'"); self.assertEqual(self.led.changed_rows(), [])   # cut off halfway
         for table in ("run", "event", "verdict"): self.led.db.execute(f"UPDATE {table} SET run_id = ?", (r["run_id"],))
         self.assertEqual(self.led.changed_rows(), [r["run_id"]])
 
@@ -736,7 +737,8 @@ class WhatTheEighthReviewFound(Base):
         r = self.go(make(version=1e15, owner=0.1), actor=1e20)
         for one in ("1.0e+15", "1000000000000000.0"):
             self.led.db.execute("UPDATE contract SET version = ?", (one,)); self.led.db.execute("UPDATE run SET contract_version = ?", (one,)); self.assertEqual(self.led.changed_rows(), [], one)
-        self.led.db.execute("UPDATE run SET actor = '1.1e+20'"); self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+        for other in ("1.1e+20", "100000000000100000000"): self.led.db.execute("UPDATE run SET actor = ?", (other,)); self.assertEqual(self.led.changed_rows(), [r["run_id"]], other)
+        self.led = Ledger(":memory:"); self.go(make(version=-0.0, owner=3150155366629925.0), actor=1.5); self.assertEqual(self.led.changed_rows(), [])
         self.led = Ledger(":memory:"); r = self.go(make(version=9007199254740993)); self.assertEqual(self.led.changed_rows(), [])
         for table, column in (("contract", "version"), ("run", "contract_version")): self.led.db.execute(f"UPDATE {table} SET {column} = '9007199254740992'")
         self.assertEqual(self.led.changed_rows(), [r["run_id"]])
@@ -748,6 +750,13 @@ class WhatTheEighthReviewFound(Base):
         led.db.execute("UPDATE contract SET body_json = ? WHERE version = '2'", ("[" * 100000,)); self.assertEqual(set(led.changed_rows()), {a["run_id"], b["run_id"]})
         led.db.execute("UPDATE event SET at = CAST('x' AS BLOB) WHERE seq = 1"); self.assertFalse(led.chained())
 
+    def test_a_subject_that_is_written_otherwise_elsewhere(self):
+        r = self.go(); self.assertEqual(self.led.changed_rows(), [])
+        with mock.patch("verify.core._subject", return_value="pay:1.234.567"): self.assertEqual(self.led.changed_rows(), [])   # {id:n} in another country, or a letter that this Python does not know
+        self.led.db.execute("UPDATE run SET subject_ref = 'pay:2'"); self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+        deep = []; [deep := [deep] for _ in range(250)]
+        with self.assertRaisesRegex(BadClaim, "200 levels"): self.go(claim={**CLAIM, "more": deep})
+        fine = []; [fine := [fine] for _ in range(150)]; self.go(claim={**CLAIM, "more": fine})
     def test_a_level_that_is_a_number(self):
         led = Ledger(":memory:"); core.verify(led, None, CLAIM, make(required_level=2), self.world); self.assertEqual(led.changed_rows(), [])
 
@@ -809,7 +818,19 @@ class WhatTheEighthReviewFound(Base):
         from verify import mcp_server
         out = io.StringIO(); mcp_server.serve(io.StringIO("\n".join(("5", "[]", '"x"', "null", "[" * 100000, "{", '{"id": 1, "method": "ping"}')) + "\n"), out)
         said = [json.loads(x) for x in out.getvalue().splitlines()]; self.assertEqual([x.get("error", {}).get("code") for x in said], [-32600] * 4 + [-32700] * 2 + [None]); self.assertEqual(said[-1]["result"], {})
-        for path in (0, 1, None, ["x"]): self.assertIn("must be text", mcp_server.call_tool("verify_validate", {"contract_path": path})[0]["error"])
+        for tool in ("verify_validate", "verify_check"):
+            for path in (0, 1, None, ["x"], "/dev/stdin", "/dev/fd/0", os.path.dirname(__file__), "no such file", "\0"): self.assertIn("must be the path of a file", mcp_server.call_tool(tool, {"contract_path": path, "claim": CLAIM})[0]["error"], path)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "c.json")
+            with open(p, "w", encoding="utf-8-sig") as f: json.dump(make(target_system="stripe", scope=[*GOOD, "r.payee"], forbidden=[{"path": "r.payee", "op": "eq", "value": "{employee}"}]), f)
+            self.assertEqual(mcp_server.call_tool("verify_validate", {"contract_path": p}), ({"valid": True, "errors": []}, False))
+            # one claim in UTF-8 and one that is not: that one has another name in it, and must not be judged with that
+            line = json.dumps({"id": 1, "method": "tools/call", "params": {"name": "verify_check", "arguments": {"contract_path": p, "claim": {**CLAIM, "employee": "M\u00fcller"}, "ledger": os.path.join(d, "l.db")}}}, ensure_ascii=False)
+            for sent, setting, want in (("utf-8", "utf-8", "fail"), ("utf-8", "cp1252", "fail"), ("latin-1", "utf-8", None)):
+                out = io.StringIO(); mcp_server.serve(io.TextIOWrapper(io.BytesIO(line.encode(sent) + b"\n"), encoding=setting), out, lambda c: World({**GOOD, "r.payee": "M\u00fcller"}))
+                got = json.loads(out.getvalue())["result"]["structuredContent"]; self.assertEqual(got.get("verdict"), want, (sent, setting, got))
+                if want is None: self.assertIn("not valid Unicode", got["error"])
+        said = [mcp_server.handle({"id": i, "method": "ping"}) for i in ([[1]], {"a": 1}, "x", 1.5)]; self.assertEqual([x.get("error", {}).get("code") for x in said], [-32600, -32600, None, None])
         out = io.StringIO(); mcp_server.serve(io.TextIOWrapper(io.BytesIO(b'{"id": 1, "method": "\xff"}\n{"id": 2, "method": "ping"}\n' + b'{"id": ' + b"9" * 5000 + b'}\n{"id": 3, "method": "ping"}\n'), encoding="utf-8"), out)
         self.assertEqual([json.loads(x)["id"] for x in out.getvalue().splitlines()], [1, 2, None, 3])
 
@@ -1223,7 +1244,7 @@ class CommandLine(unittest.TestCase):
             if code: push.assert_not_called()
             else: push.assert_called_once_with(self.led, "https://x.invalid", "top-secret")
         with mock.patch.dict(os.environ, VERIFY_HOSTED_KEY="k"):
-            for to in ("https://me:top-secret@x.invalid", "https://x.invalid/?key=top-secret"): code, out, err = self.cli("push", self.led, "--to", to); self.assertEqual(code, 2); self.assertNotIn("secret", out + err)
+            for to in ("https://me:top-secret@x.invalid", "https://x.invalid/?key=top-secret", "https://x.invalid/#top-secret"): code, out, err = self.cli("push", self.led, "--to", to); self.assertEqual(code, 2); self.assertNotIn("secret", out + err); self.assertIn("the address alone", err)
     def test_the_key_stays_with_the_host_it_is_for(self):
         import http.server
         seen = []; self.cli("check", self.c, self.claim, "--ledger", self.led)
@@ -1233,6 +1254,13 @@ class CommandLine(unittest.TestCase):
         there = http.server.HTTPServer(("127.0.0.1", 0), There); t = threading.Thread(target=there.serve_forever, daemon=True); t.start(); self.addCleanup(there.server_close); self.addCleanup(there.shutdown)
         with mock.patch.dict(os.environ, VERIFY_HOSTED_KEY="k"): code, _, err = self.cli("push", self.led, "--to", f"http://127.0.0.1:{there.server_port}")
         self.assertEqual((code, seen), (2, ["/v1/verify-chain"])); self.assertIn("302", err)
+    def test_a_zendesk_token_that_was_pasted_badly(self):
+        from verify import zendesk
+        for token, said in (("top\nsecret", "no token has"), (" top-secret\n", None)):
+            with mock.patch.dict(os.environ, ZENDESK_SUBDOMAIN="x", ZENDESK_AGENT_OAUTH=token, ZENDESK_VERIFY_TOKEN=""), mock.patch("verify.zendesk.zd_http") as made, mock.patch("verify.zendesk.run", side_effect=SystemExit("ran")), mock.patch("os.makedirs"):
+                with self.assertRaises(SystemExit) as e: zendesk.main()
+            if said: self.assertIn(said, str(e.exception)); self.assertNotIn("secret", str(e.exception)); made.assert_not_called()
+            else: made.assert_called_once_with("x", "Bearer top-secret")
     def test_a_ledger_that_is_damaged_or_in_use(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led); other = os.path.join(self.d, "other.db"); con = sqlite3.connect(other); con.execute("CREATE TABLE event (x)"); con.commit(); con.close()
         self.assertEqual(self.cli("ledger", other)[0], 2)
@@ -1242,12 +1270,20 @@ class CommandLine(unittest.TestCase):
         con = sqlite3.connect(other + "2"); con.execute("INSERT INTO run SELECT NULL, contract_id, contract_version, subject_ref, actor, started_at FROM run"); con.commit(); con.close()
         code, _, err = self.cli("ledger", other + "2"); self.assertEqual(code, 1); self.assertIn("something else about None", err)
         self.assertIn(b"CREATE TABLE", whole); self.assertIn(b"pay:1", whole); self.assertEqual(self.cli("ledger", other)[0], 0)
-        for damaged in (whole.replace(b"CREATE TABLE", b"CREATE TABLR"), whole.replace(b"CREATE TABLE", b"CREATE \xb8ABLE"), whole[:5000], whole.replace(b"pay:1", b"pa\xb8:1")):
-            with open(other, "wb") as f: f.write(damaged)
-            for a in (("ledger", other), ("report", other)): self.assertEqual(self.cli(*a)[0], 2, a)
+        for i, damaged in enumerate((whole.replace(b"CREATE TABLE", b"CREATE TABLR"), whole.replace(b"CREATE TABLE", b"CREATE \xb8ABLE"), whole[:5000], whole.replace(b"pay:1", b"pa\xb8:1"))):
+            one = os.path.join(self.d, f"damaged{i}.db")   # a name of its own: a lock on the one before it would be the reason
+            with open(one, "wb") as f: f.write(damaged)
+            for a in (("ledger", one), ("report", one)): code, _, err = self.cli(*a); self.assertEqual(code, 2, a); self.assertNotIn("locked", err); self.assertNotIn("pa\ufffd", err)
+        # an index that leaves a run out: the report reads by it, and the comparison does not
+        con = sqlite3.connect(other); size, page = con.execute("PRAGMA page_size").fetchone()[0], con.execute("SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_verdict_1'").fetchone()[0]
+        rid = con.execute("SELECT run_id FROM verdict").fetchone()[0].encode(); con.close(); at = whole.index(rid, (page - 1) * size, page * size); one = os.path.join(self.d, "index.db")
+        with open(one, "wb") as f: f.write(whole[:at + 15] + (b"1" if whole[at + 15:at + 16] == b"0" else b"0") + whole[at + 16:])
+        for a in (("ledger", one), ("report", one)): code, _, err = self.cli(*a); self.assertEqual(code, 2, a); self.assertIn("malformed", err)
         for why in ("database is locked", "database disk image is malformed", "attempt to write a readonly database", "table run has no column named x", "table run has 7 columns but 6 values were supplied", "unsupported file format", "Could not decode to UTF-8 column 'verdict'"):
             with mock.patch("verify.cli.command", side_effect=sqlite3.DatabaseError(why)), contextlib.redirect_stderr(io.StringIO()) as err: self.assertEqual(cli.main([]), 2)
             self.assertIn(why, err.getvalue())
+        with mock.patch("verify.cli.command", side_effect=sqlite3.DatabaseError("Could not decode to UTF-8 column 'payload_json' with text '{\"name\": \"Ana Lee\"}'")), contextlib.redirect_stderr(io.StringIO()) as err: self.assertEqual(cli.main([]), 2)
+        self.assertIn("payload_json", err.getvalue()); self.assertNotIn("Ana", err.getvalue())
     def test_an_export_over_the_ledger(self):
         self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0); link = os.path.join(self.d, "link"); os.symlink(self.led, link)
         con = sqlite3.connect(self.led); con.execute("PRAGMA journal_mode=WAL"); con.execute("BEGIN IMMEDIATE"); con.execute("CREATE TABLE IF NOT EXISTS t (x)"); con.commit(); self.assertTrue(os.path.exists(self.led + "-wal"))

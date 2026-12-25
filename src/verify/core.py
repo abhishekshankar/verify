@@ -1,5 +1,5 @@
 """Verify core: contracts -> independent readback -> 5 verdicts -> hash-chained ledger."""
-import contextlib, sqlite3, json, hashlib, http.client, operator, os, re, time, uuid
+import contextlib, sqlite3, json, hashlib, http.client, math, operator, os, re, time, uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -311,17 +311,16 @@ class Ledger:
                     LEFT JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version""")}
         def held(v, column):
             """Is this what a TEXT column makes of v? How it writes a long number differs between versions of SQLite."""
-            if isinstance(v, float): return f"{float(column):.15g}" == f"{v:.15g}"
+            if isinstance(v, float): return math.isclose(float(column), v, rel_tol=1e-14)
             return column == (str(int(v)) if isinstance(v, int) else v)
         def same(run_id):
             subject, actor, body, body_hash, registered, *named = runs[run_id]
             contract, sha = json.loads(body), hashlib.sha256(body.encode()).hexdigest()
             if body_hash != sha or not all(held(contract[k], v) for k, v in zip(("owner", "id", "version"), named)): return False
-            claim = json.loads(claims[run_id])
-            if len(run_id) > 8 and subject != _subject(contract, claim): return False   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
-            if run_id not in final and run_id not in listed: return True      # cut off halfway: claimed, and never looked at
+            if run_id not in final and run_id not in listed:   # cut off halfway: claimed, and never looked at
+                return len(run_id) == 8 or subject == _subject(contract, json.loads(claims[run_id]))   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
             verdict, level, independence, reasons, seq = listed[run_id]
-            said, row = final[run_id], {"verdict": verdict, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
+            said, row = final[run_id], {"subject": subject, "verdict": verdict, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
             return all(row[k] == said[k] for k in row if k in said) and all(held(said[k], v) for k, v in (("level", level), ("independence", independence), ("actor", actor)) if k in said)
         def odd(run_id):
             try: return not same(run_id)
@@ -505,6 +504,8 @@ def actor_of(claim):
     if not isinstance(a, str) or not a: raise BadClaim("actor must be text")
     return a
 
+def _deeper(v, levels): return levels < 0 or any(_deeper(x, levels - 1) for x in (v.values() if isinstance(v, dict) else v if isinstance(v, list) else ()))
+
 def run(ledger, sor_path, claim, contract, reader, actor="support-agent", independence="full", raw_dir=None):
     """Run one verification. Returns run_id, verdict, level, reasons, independence and what judge() adds.
 
@@ -519,6 +520,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     try: json.dumps(claim, ensure_ascii=False).encode()
     except UnicodeEncodeError: raise BadClaim("claim holds text that is not valid Unicode")
     claim = json.loads(json.dumps(json.loads(json.dumps(claim)), sort_keys=True))   # as the ledger will hold it: a tuple or an enum reads otherwise
+    if _deeper(claim, 200): raise BadClaim("claim is nested more than 200 levels deep")   # one version of Python writes what another cannot read
     # Contract registration, run insertion and the first event are ONE atomic unit (local DB steps only, no IO).
     # Own transaction: rollback discards everything. Caller transaction: a savepoint limits the rollback so
     # unrelated pending caller writes survive; on success the commit includes caller writes (existing behavior).
@@ -526,9 +528,9 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     own = ledger._begin_writer()
     if not own: ledger.db.execute("SAVEPOINT verify_start")
     try:
-        registered = register(ledger, contract); pinned = _before_action(registered, claim)
+        registered = register(ledger, contract); pinned = _before_action(registered, claim); subject = _subject(contract, claim)
         ledger.db.execute("INSERT INTO run VALUES (?,?,?,?,?,?)", (run_id, contract["id"], contract["version"],
-                          _subject(contract, claim), actor, now()))
+                          subject, actor, now()))
         ledger._append(run_id, "action_claimed", claim)       # claim recorded, never used as evidence
         ledger._commit(own, None if own else "verify_start")   # savepoint stays active through the commit
     except BaseException:
@@ -544,7 +546,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     own = ledger._begin_writer()
     if not own: ledger.db.execute("SAVEPOINT verify_terminal")
     try:
-        seq = ledger._append(run_id, "verdict_final", {"verdict": r["verdict"], "level": r["level"], "independence": independence, "reasons": r["reasons"], "actor": actor, "contract_registered_at": registered,
+        seq = ledger._append(run_id, "verdict_final", {"verdict": r["verdict"], "level": r["level"], "independence": independence, "reasons": r["reasons"], "subject": subject, "actor": actor, "contract_registered_at": registered,
                                                        "contract_sha256": hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest(), **said})
         ledger.db.execute("INSERT INTO verdict VALUES (?,?,?,?,?,?)", (run_id, r["verdict"], r["level"], independence, json.dumps(r["reasons"]), seq))
         ledger._commit(own, None if own else "verify_terminal")

@@ -115,7 +115,8 @@ def database_snapshot():
                     and identity[3:] == ("UTF8", "on", False), "Local primary database identity/read-only proof failed")
             relations = connection.execute("SELECT n.nspname,c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                 "WHERE c.relkind='r' AND n.nspname !~ '^pg_' AND n.nspname<>'information_schema'").fetchall()
-            require(set(relations) == {("public", name) for name in TABLES}, "Unexpected target tables")
+            # reader_key came after the cutover: it holds no record, only hashes of keys that can read
+            require(set(relations) - {("public", "reader_key")} == {("public", name) for name in TABLES}, "Unexpected target tables")
             tables = cutover.source_inventory(connection)
             store = SnapshotStore(connection)
             tenants = connection.execute("SELECT id FROM public.tenant ORDER BY id").fetchall()

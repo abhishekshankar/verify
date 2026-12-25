@@ -1,0 +1,44 @@
+{
+  "id": "issue.done.jira",
+  "version": "1.0.0",
+  "owner": "engineering",
+  "target_system": "rest",
+  "subject_ref": "issue:{issue}",
+  "subject_present": "issue.exists",
+  "source": {
+    "url": "https://{env:JIRA_VERIFY_HOST}/rest/api/3/issue/{issue}?fields=status",
+    "auth": {
+      "env": "JIRA_VERIFY_TOKEN",
+      "scheme": "Basic"
+    },
+    "fields": {
+      "issue.exists": "",
+      "issue.key": "/key",
+      "issue.status": "/fields/status/name",
+      "issue.category": "/fields/status/statusCategory/key"
+    }
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "issue.key",
+      "op": "eq",
+      "value": "{issue}"
+    },
+    {
+      "path": "issue.category",
+      "op": "eq",
+      "value": "done"
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "issue.exists",
+    "issue.key",
+    "issue.status",
+    "issue.category"
+  ]
+}

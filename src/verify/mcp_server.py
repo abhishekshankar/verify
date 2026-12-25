@@ -4,8 +4,11 @@
     python -m verify.mcp_server --selftest
 
 Tools: verify_check, verify_validate. Credentials come from the same env vars as `verify check`.
+The agent names the contract. With VERIFY_CONTRACTS_DIR set, only contracts in that folder are used. The rest and sql
+readers need it: their contracts say what is read, and the agent whose work is checked must not decide that.
+VERIFY_LEDGER sets the ledger; the agent's own choice then counts for nothing.
 """
-import json, sys
+import json, os, sys
 from . import __version__, contract
 from .core import check
 
@@ -31,14 +34,19 @@ def call_tool(name, args, reader_for=None):
         with open(args["contract_path"]) as f: errs = contract.validate(json.load(f))
         return {"valid": not errs, "errors": errs}, False
     if name == "verify_check":
-        c = contract.load(args["contract_path"])
+        path, home = os.path.realpath(args["contract_path"]), os.environ.get("VERIFY_CONTRACTS_DIR")
+        if home and os.path.commonpath([os.path.realpath(home), path]) != os.path.realpath(home):
+            return {"error": "the contract is not in VERIFY_CONTRACTS_DIR"}, True
+        c = contract.load(path)
+        if not home and c["target_system"] in ("rest", "sql"):
+            return {"error": "set VERIFY_CONTRACTS_DIR to the folder of contracts that people wrote; rest and sql contracts are used only from there"}, True
         if reader_for is None:
             from .cli import reader_for
         try:
             reader = reader_for(c)
         except SystemExit as e:              # cli.reader_for exits on missing env; report, don't die
             return {"error": str(e.code)}, True
-        return check(c, args["claim"], reader, ledger=args.get("ledger") or "verify.db"), False
+        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db"), False
     raise KeyError(name)
 
 

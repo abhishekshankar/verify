@@ -1,4 +1,17 @@
 # Changelog
+## Unreleased
+- `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
+
+## 0.5.0 (2026-12-24)
+- `rest`: a reader for any JSON REST API, described in the contract (`source`: url, credential, JSON Pointers). GET only, https only (http for localhost), redirects not followed, claim values percent-encoded. The operator sets the host (`JIRA_VERIFY_HOST`), and a credential goes only to the host of its own system. A field that is absent blocks unless the contract calls it optional, so a typo cannot pass a check
+- `sql`: a reader for SQLite and PostgreSQL (`pip install 'verify-outcomes[postgres]'`), one read-only SELECT with bound values; two rows for one record block
+- Contracts and `verify init` for Salesforce cases, Jira issues, Google Sheets cells and a SQL order. Tested against a local web server, SQLite and PostgreSQL; no live run against Salesforce, Jira or Google yet
+- MCP server: `VERIFY_CONTRACTS_DIR` limits contracts to one folder. `rest` and `sql` contracts are refused without it, because the calling agent must not decide what is read
+- A claim with `null` in a field the contract uses is refused: it would equal an empty field in the system and pass
+- Fixed: `gt` and `lt` on two texts compared letters, so the amount `"100.00"` was `lt "20.00"` and passed. Numbers given as text are now compared as numbers, exactly (`9007199254740993` is not `9007199254740992`), and times as times
+- `blocked` instead of a guess or an error: `gt` and `lt` on anything but two numbers or two times of one kind; a time with a zone against one without; `true` against `1`; two texts that are one number written differently (`"7"`, `"007"`)
+- MCP server: `VERIFY_LEDGER` fixes the ledger, so the calling agent cannot choose it
+- A check without `value` is refused, except for `exists`; `preconditions` and `forbidden` may be left out
 ## 0.4.3 (2026-11-08)
 - Comparisons treat a numeric string as a number when the other side is a number (`"749.95"` == `749.95`). A correct Shopify refund claim sent with the amount as text failed live.
 

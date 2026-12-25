@@ -1,6 +1,7 @@
 """Verify core: contracts -> independent readback -> 5 verdicts -> hash-chained ledger."""
-import sqlite3, json, hashlib, time, uuid
-from datetime import datetime, timezone
+import sqlite3, json, hashlib, operator, re, time, uuid
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 
 def now(): return datetime.now(timezone.utc).isoformat()
 
@@ -10,18 +11,48 @@ class Blocked(Exception):
         super().__init__(msg); self.retry_after = retry_after
 
 # ---------------- evaluation ----------------
-def _num(a, b):
-    """Money arrives as text from many APIs and agents ("749.95"): if one side is a number, read the other as one too."""
-    isnum = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
-    try:
-        if isnum(a) and isinstance(b, str): return a, float(b)
-        if isnum(b) and isinstance(a, str): return float(a), b
-    except ValueError: pass
+NUMBER = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*", re.A)
+TIME = re.compile(r"(\d{4}-\d\d-\d\d)(?:[T ](\d\d:\d\d)(?::(\d\d)(?:\.(\d{1,9}))?)?(Z|[+-]\d\d(?::?\d\d)?)?)?", re.A)
+
+def _number(v):
+    """A number, or a text that is one ("749.95": money arrives as text from many APIs), exactly. Else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float, str)) or (isinstance(v, str) and not NUMBER.fullmatch(v)): return None
+    try: n = Decimal(v) if isinstance(v, float) and abs(v) >= 2**53 else Decimal(str(v))   # 0.1 is "0.1"; a large float is a whole number
+    except InvalidOperation: return None
+    return n if n.is_finite() else None
+
+def _time(v):
+    """An ISO text as a date, a time without a zone, or a moment. Else None. (Python 3.10 reads fewer forms by itself.)"""
+    m = TIME.fullmatch(v) if isinstance(v, str) else None
+    if not m: return None
+    day, minute, second, part, zone = m.groups()
+    if (part or "")[6:].strip("0"): raise TypeError             # finer than Python can hold
+    if zone: zone = "+00:00" if zone == "Z" else f"{zone[:3]}:{zone[3:].strip(':') or '00'}"
+    try: return datetime.fromisoformat(f"{day}T{minute}:{second or '00'}.{(part or '').ljust(6, '0')}{zone or ''}") if minute else date.fromisoformat(day)
+    except ValueError: return None
+
+def _pair(a, b, order=False):
+    """Two values as numbers or as times of one kind; as they are when only equality is asked. TypeError when that
+    would be a guess: a guess can become a false pass."""
+    if a is None or b is None or type(a) is type(b) is bool or (type(a) is type(b) is str and a == b and not order): return a, b
+    if isinstance(a, bool) or isinstance(b, bool): raise TypeError
+    x, y = _number(a), _number(b)
+    if x is not None and y is not None:
+        if not order and type(a) is type(b) is str:
+            if x == y: raise TypeError                         # "7" and "007": one number, but perhaps two ids
+            return a, b
+        return x, y
+    x, y = _time(a), _time(b)
+    if x is not None and y is not None:
+        if type(x) is not type(y) or (getattr(x, "tzinfo", None) is None) != (getattr(y, "tzinfo", None) is None): raise TypeError
+        return x, y
+    if order: raise TypeError                                  # letters have an order too, but not the one that is meant
     return a, b
 
-OPS = {"eq": lambda a, b: (lambda x, y: x == y)(*_num(a, b)), "ne": lambda a, b: (lambda x, y: x != y)(*_num(a, b)),
-       "gt": lambda a, b: a is not None and (lambda x, y: x > y)(*_num(a, b)),
-       "lt": lambda a, b: a is not None and (lambda x, y: x < y)(*_num(a, b)), "exists": lambda a, b: a is not None}
+def _op(compare, order=False): return lambda a, b: compare(*_pair(a, b, order))
+
+OPS = {"eq": _op(operator.eq), "ne": _op(operator.ne), "exists": lambda a, b: a is not None,
+       "gt": lambda a, b: a is not None and _op(operator.gt, True)(a, b), "lt": lambda a, b: a is not None and _op(operator.lt, True)(a, b)}
 
 def resolve(v, claim):
     if isinstance(v, str) and v.startswith("{") and v.endswith("}"): return claim[v[1:-1]]
@@ -29,17 +60,23 @@ def resolve(v, claim):
 
 def evaluate(contract, fields, claim):
     """Returns (verdict, level, reasons). Unknown fails closed."""
-    def run(checks): return [(c, fields.get(c["path"]), OPS[c["op"]](fields.get(c["path"]), resolve(c["value"], claim)))
-                             for c in checks]
-    pre = run(contract["preconditions"])
+    def one(c):
+        got, want = fields.get(c["path"]), resolve(c.get("value"), claim)
+        try: return c, got, OPS[c["op"]](got, want)
+        except TypeError: unclear.append(f"{c['path']} = {got!r} cannot be compared ({c['op']}) with {want!r}")
+    def run(checks): return [r for r in map(one, checks) if r]
+    unclear = []
+    pre = run(contract.get("preconditions", []))
     if not all(ok for *_, ok in pre):
         return "inapplicable", "L0", [f"precondition {c['path']}={got!r}" for c, got, ok in pre if not ok]
+    if unclear: raise Blocked("; ".join(unclear))
     if fields.get(contract.get("subject_present", "refund.amount")) in (None, False):   # subject record absent
         return "not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"]
-    bad = [f"forbidden {c['path']}={got!r}" for c, got, hit in run(contract["forbidden"]) if hit]
-    bad += [f"{c['path']} = {got!r}, expected {c['op']} {resolve(c['value'], claim)!r}"
+    bad = [f"forbidden {c['path']}={got!r}" for c, got, hit in run(contract.get("forbidden", [])) if hit]
+    bad += [f"{c['path']} = {got!r}, expected {c['op']} {resolve(c.get('value'), claim)!r}"
             for c, got, ok in run(contract["postconditions"]) if not ok]
-    return ("fail", "L2", bad) if bad else ("pass", contract["required_level"], [])
+    if unclear and not bad: raise Blocked("; ".join(unclear))    # what is certainly wrong stays a fail: a claim must not hide it
+    return ("fail", "L2", bad + unclear) if bad else ("pass", contract["required_level"], [])
 
 # ---------------- ledger (doc 03) ----------------
 LEDGER_SQL = """
@@ -147,7 +184,7 @@ def _undo_savepoint(db, name):
 
 HOSTED_EXPORT_KEYS = frozenset({"payload_sha256", "tombstoned_at"})
 
-def verify_export(lines):
+def verify_export(lines, erased=None):
     """Check an exported JSONL ledger offline. Returns (ok, events, head). Never raises on bad input.
     Each line may be str, bytes or bytearray (bytes are decoded by json.loads; malformed bytes fail closed).
 
@@ -155,6 +192,10 @@ def verify_export(lines):
     fields, non-positive or non-strictly-increasing seq (gaps allowed; seq is SQLite-emitted metadata and
     is not part of the hash), blank lines before the chain_head line, and anything but whitespace after it.
     Trailing whitespace (including blank lines after the chain_head line) is permitted.
+
+    A hosted ledger can erase the content of old events (payload_json null, tombstoned_at set). Their hash cannot
+    be recomputed, only its place in the chain checked: anything else in such a line may have been changed. An
+    export with one fails, unless the caller passes a list as `erased`; it then gets the seq of each, to report.
 
     LIMITATION: this checks internal integrity only (hash links and the final head matching the last
     event). It cannot authenticate who produced the export, nor prove it is complete (e.g. a truncated
@@ -183,10 +224,16 @@ def verify_export(lines):
         if any(e.get(k) is not None and not isinstance(e[k], str) for k in HOSTED_EXPORT_KEYS): return False, n, None
         seq = e["seq"]
         if not isinstance(seq, int) or isinstance(seq, bool) or seq <= last_seq: return False, n, None
-        if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "payload_json", "prev_hash", "hash")): return False, n, None
+        if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "prev_hash", "hash")): return False, n, None
+        gone = erased is not None and e["payload_json"] is None and bool(e.get("tombstoned_at"))
+        if not gone and not isinstance(e["payload_json"], str): return False, n, None
         if e["evidence_hash"] is not None and not isinstance(e["evidence_hash"], str): return False, n, None
         row = {k: e[k] for k in Ledger.EVENT_KEYS}
-        if e["prev_hash"] != prev or e["hash"] != hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest():
+        if e["prev_hash"] != prev: return False, n, None
+        if gone:
+            if not re.fullmatch(r"[0-9a-f]{64}", e["hash"]): return False, n, None
+            erased.append(seq)
+        elif e["hash"] != hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest():
             return False, n, None
         prev, n, last_seq = e["hash"], n + 1, seq
     return head is not None and head == prev, n, head
@@ -200,6 +247,9 @@ def claim_fields(contract):
         for c in contract.get(g, []):
             v = c.get("value")
             if isinstance(v, str) and v.startswith("{") and v.endswith("}"): need.add(v[1:-1])
+    if contract.get("target_system") not in ("rest", "sql"): return need
+    source = contract["source"]                                # rest: {name} in the url; sql: :name in the query
+    need |= set(re.findall(r"\{(\w+)\}", source.get("url", ""))) | set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", source.get("query", "")))
     return need
 
 
@@ -215,7 +265,10 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
     count as drift: publish the change under a NEW version. Stored contracts are never retroactively
     corrected or rewritten."""
     missing = sorted(claim_fields(contract) - set(claim))
+    missing += sorted(k for k in claim_fields(contract) & set(claim) if claim[k] is None)   # null would equal an empty field
     if missing: raise BadClaim(f"claim is missing {', '.join(missing)} (needed by contract {contract['id']})")   # before any ledger write
+    try: json.dumps(claim, ensure_ascii=False).encode()
+    except UnicodeEncodeError: raise BadClaim("claim holds text that is not valid Unicode")
     body = json.dumps(contract, sort_keys=True)
     body_hash = hashlib.sha256(body.encode()).hexdigest()
     # Contract registration, run insertion and the first event are ONE atomic unit (local DB steps only, no IO).
@@ -253,8 +306,9 @@ def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", ind
             verdict, level, reasons = "blocked", "L0", [str(e)]
             continue
         ledger.event(run_id, "readback_observed", fields, evidence=raw)
-        verdict, level, reasons = evaluate(contract, fields, claim)
-        if verdict != "not_observed": break                    # retry only missing evidence
+        try: verdict, level, reasons = evaluate(contract, fields, claim)
+        except Blocked as e: verdict, level, reasons = "blocked", "L0", [str(e)]
+        if verdict not in ("not_observed", "blocked"): break   # retry only missing evidence
     # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.
     # If a caller transaction is active at this point, a savepoint limits rollback on terminal failure.
     own = ledger._begin_writer()

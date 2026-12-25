@@ -52,6 +52,7 @@ def call_tool(name, args, reader_for=None):
 
 def handle(msg, reader_for=None):
     """One JSON-RPC message in -> response dict, or None for notifications."""
+    if not isinstance(msg, dict): return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "one JSON object per line"}}
     mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
     if mid is None: return None
     def ok(result): return {"jsonrpc": "2.0", "id": mid, "result": result}
@@ -78,7 +79,7 @@ def serve(inp=sys.stdin, out=sys.stdout, reader_for=None):
         if not line.strip(): continue
         try:
             resp = handle(json.loads(line), reader_for)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}}
         if resp is not None:
             out.write(json.dumps(resp) + "\n"); out.flush()

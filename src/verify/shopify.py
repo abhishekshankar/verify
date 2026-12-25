@@ -14,7 +14,8 @@ Docs:
   https://shopify.dev/docs/api/usage/versioning
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, verify, wait_for
+from fractions import Fraction
+from .core import Blocked, Ledger, same_record, verify, wait_for
 
 API_VERSION = "2026-10"   # pinned; Shopify supports each stable version for at least 12 months
 
@@ -69,11 +70,12 @@ def sh_http(shop, token):
 def make_reader(http):
     def reader(_unused, claim):
         order = http(QUERY, {"id": gid("Order", claim["order"])})["order"]   # null when there is none; an answer without it says nothing
+        if order: same_record(order.get("id"), gid("Order", claim["order"]))
         refunds = (order or {}).get("refunds") or []
         r = next((x for x in refunds if x["id"] == gid("Refund", claim["refund_id"])), None)
         txns = r["transactions"]["nodes"] if r else []
         raw = {"refund.exists": r is not None,
-               "refund.amount": round(sum(float(t["amountSet"]["shopMoney"]["amount"]) for t in txns), 2) if r else None,
+               "refund.amount": float(sum(Fraction(t["amountSet"]["shopMoney"]["amount"]) for t in txns)) if r else None,
                "refund.transactions_ok": bool(txns) and all(t["kind"] == "REFUND" and t["status"] == "SUCCESS" for t in txns) if r else None,
                "order.refund_count": len(refunds) if order else None}
         return raw, json.dumps(order, sort_keys=True)

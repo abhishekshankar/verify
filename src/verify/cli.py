@@ -19,7 +19,7 @@
   verify demo {local,stripe,zendesk}
   verify selfcheck
 """
-import http.client, json, os, sqlite3, sys, urllib.error
+import http.client, json, os, re, sqlite3, sys, urllib.error
 from datetime import datetime, timedelta, timezone
 from . import after, contract, hubspot, intercom, local, rest, shopify, sql, stripe, traces, trial, zendesk
 from . import __version__
@@ -281,7 +281,7 @@ def main(argv=None):
         if not e.filename: raise
         why = f"{e.filename}: {e.strerror}"
     except sqlite3.DatabaseError as e:
-        if str(e) not in ("file is not a database", "unable to open database file", "attempt to write a readonly database"): raise
+        if not re.search("not a database|unable to open|readonly database|is locked|is malformed|no such column|has no column|columns but", str(e)): raise   # those: damaged, in use, or a database of something else
         why = f"the ledger: {e}"
     print(f"error: {why}", file=sys.stderr); return 2
 
@@ -317,8 +317,9 @@ def command(a):
         if code is not None: return code
     if a[:1] == ["push"] and len(a) == 4 and a[2] == "--to":
         from .push import push
-        key = os.environ.get("VERIFY_HOSTED_KEY")
+        key = (os.environ.get("VERIFY_HOSTED_KEY") or "").strip()
         if not key: print("error: set VERIFY_HOSTED_KEY", file=sys.stderr); return 2
+        if not (key.isascii() and key.isprintable()): print("error: VERIFY_HOSTED_KEY holds a character no key has", file=sys.stderr); return 2   # http.client would print it
         try: r = push(a[1], a[3], key)
         except urllib.error.HTTPError as e: print(f"error: {e.url} answered {e.code} {e.reason}", file=sys.stderr); return 2
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as e: print(f"error: {e}", file=sys.stderr); return 2

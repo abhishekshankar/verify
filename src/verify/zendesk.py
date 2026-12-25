@@ -11,7 +11,7 @@ If ZENDESK_VERIFY_TOKEN is missing, Verify reuses agent auth -> independence=deg
     python3 -I zendesk_demo.py --check   # offline check with a fake Zendesk
 """
 import os, sys, tempfile, json, base64, urllib.request, urllib.error
-from .core import Blocked, Ledger, url_id, verify
+from .core import Blocked, Ledger, same_record, url_id, verify
 
 CONTRACT = {
     "id": "ticket.solved.with_reply.zendesk", "version": "1.1.0", "owner": "support-ops",
@@ -63,11 +63,12 @@ def make_reader(http):
         sc, c = http("GET", f"/tickets/{url_id(claim['ticket'])}/comments.json?include=users")
         answer = json.dumps({"ticket": t, "comments": c}, sort_keys=True)
         if st == 200 and "status" not in t["ticket"]: raise Blocked("the answer holds no ticket")
+        if st == 200: same_record(t["ticket"].get("id"), claim["ticket"])
         t = t.get("ticket", {}) if st == 200 else {}
         role = {u["id"]: u.get("role") for u in c.get("users") or []}
         public = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != t.get("requester_id")] if sc == 200 else []
         told = [x for x in public if role.get(x.get("author_id")) in ("agent", "admin")]   # a colleague of the customer, in CC, writes public comments too
-        unread = (sc != 200 and st == 200) or (sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))) or any(role.get(x.get("author_id")) is None for x in public)
+        unread = (sc != 200 and st == 200) or (sc == 200 and (not isinstance(c.get("comments"), list) or c.get("next_page") or (c.get("meta") or {}).get("has_more"))) or any(role.get(x.get("author_id")) is None for x in public)
         raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"),
                # Zendesk closes a ticket that is merged into another one, solved or not, and only this tag tells
                **({"ticket.auto_closed_tag": "auto_closed_no_reply" in t["tags"], "ticket.merged": "closed_by_merge" in t["tags"]} if isinstance(t.get("tags"), list) else {}),

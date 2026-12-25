@@ -6,7 +6,7 @@ Env (never in code or chat):
 Checks a RevOps agent's claim "deal moved to Closed Won for $X, linked to company Y".
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, url_id, verify, wait_for
+from .core import Blocked, Ledger, same_record, url_id, verify, wait_for
 
 CONTRACT = {
     "id": "deal.closed_won.hubspot", "version": "1.0.0", "owner": "revops",
@@ -38,6 +38,7 @@ def hs_http(token):
 def make_reader(http):
     def reader(_unused, claim):
         st, d = http("GET", f"/crm/v3/objects/deals/{url_id(claim['deal'])}?properties=dealstage,amount&associations=companies")
+        if st == 200: same_record(d.get("id"), claim["deal"])    # HubSpot answers for a merged deal with the one it went into
         p = d["properties"] if st == 200 else {}                 # an answer without it says nothing about the deal
         # HubSpot v3 lists one company twice (deal_to_company + deal_to_company_unlabeled): dedupe, keep order
         companies = list(dict.fromkeys(a["id"] for a in d.get("associations", {}).get("companies", {}).get("results", []))) if st == 200 else []
@@ -54,7 +55,7 @@ def fake_hubspot(deals):
         if method != "GET": raise Blocked("hubspot HTTP 403: read-only scope")
         d = deals.get(path.split("/")[5].split("?")[0])
         if d is None: return 404, {}
-        return 200, {"properties": {"dealstage": d[0], "amount": d[1]},
+        return 200, {"id": path.split("/")[5].split("?")[0], "properties": {"dealstage": d[0], "amount": d[1]},
                      "associations": {"companies": {"results": [{"id": c, "type": t} for c in d[2]
                                                                 for t in ("deal_to_company", "deal_to_company_unlabeled")]}}}
     return http

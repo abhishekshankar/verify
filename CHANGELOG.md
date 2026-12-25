@@ -30,6 +30,14 @@
 - Stripe, Zendesk, HubSpot, Intercom and Shopify: an answer with status 200 that does not hold the record is `blocked`, not an absent record
 - Stripe: a list of refunds that could not be read is no longer counted as "no other refund"; the check on it blocks
 - Stripe refund contract 1.1.0: the refund must be on the claimed charge
+- `verify.verify()` in Python: a check on a field outside the contract's `scope` is `blocked`, as `verify check` already refused such a contract; it was judged
+- `gt` and `lt` on two booleans are `blocked`; `true` was "more than" `false`
+- Zendesk and Intercom: an answer without the list of comments or parts is not "no replies". Stripe, Zendesk, HubSpot, Intercom and Shopify: an answer about another record than the claimed one, such as the deal it was merged into, is `blocked`; HubSpot passed on it
+- Shopify: amounts are compared as they are, not rounded to two decimals, so 10.004 KWD is no longer 10.00
+- `subject_ref` must be text that a claim can fill in: `{id`, `{}` and `{id.x}` are refused
+- `verify push` ignores a line end around `VERIFY_HOSTED_KEY`, and refuses a key with one inside; the error text of Python's HTTP client held the key
+- `verify traces`: calls in a list within a list are read; they were left out without a word
+- MCP server: a line that is JSON but no object, or nested too deep, gets an error; it ended the server
 - Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet
 - `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
 

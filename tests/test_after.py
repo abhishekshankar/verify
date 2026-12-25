@@ -449,7 +449,7 @@ class WhatTheThirdReviewFound(Base):
 
     def test_zendesk_comments(self):
         from verify import zendesk
-        ticket, told = {"ticket": {"status": "solved", "requester_id": 1, "tags": []}}, {"public": True, "author_id": 2, "body": "refund sent"}
+        ticket, told = {"ticket": {"id": 5, "status": "solved", "requester_id": 1, "tags": []}}, {"public": True, "author_id": 2, "body": "refund sent"}
         people = [{"id": 1, "role": "end-user"}, {"id": 2, "role": "agent"}]
         def read(st, sc, comments): return zendesk.make_reader(lambda _m, path: (sc, {"users": people, **comments}) if "comments" in path else (st, ticket if st == 200 else {}))(None, {"ticket": 5})[0]
         self.assertEqual(read(200, 200, {"comments": [told]})["ticket.last_public_reply"], "refund sent"); self.assertIsNone(read(200, 200, {"comments": []})["ticket.last_public_reply"])
@@ -527,7 +527,7 @@ class WhatTheFifthReviewFound(Base):
         def said(*authors, status="solved", users=people, public=True):
             def http(_m, path):
                 asked.append(path)
-                if "comments" not in path: return 200, {"ticket": {"status": status, "requester_id": 1, "tags": []}}
+                if "comments" not in path: return 200, {"ticket": {"id": 7, "status": status, "requester_id": 1, "tags": []}}
                 return 200, {"comments": [{"public": public, "author_id": a, "body": f"from {a}"} for a in (1, *authors)], **({} if users is None else {"users": users})}
             read = zendesk.make_reader(http)
             return run(Ledger(":memory:"), None, {"ticket": 7}, {**c, "settle_window_s": 0, "max_attempts": 1}, read)["verdict"], read(None, {"ticket": 7})[0].get("ticket.last_public_reply", "not read")
@@ -574,7 +574,7 @@ class WhatTheSixthReviewFound(Base):
         def said(tags, **more):
             def http(_m, path):
                 if "comments" in path: return 200, {"comments": [{"public": True, "author_id": 2, "body": "We are looking into it"}], "users": [{"id": 2, "role": "agent"}]}
-                return 200, {"ticket": {"status": "closed", "requester_id": 1, **({} if tags is None else {"tags": tags})}}
+                return 200, {"ticket": {"id": 7, "status": "closed", "requester_id": 1, **({} if tags is None else {"tags": tags})}}
             return run(Ledger(":memory:"), None, {"ticket": 7}, c, zendesk.make_reader(http))["verdict"]
         self.assertEqual([said(["closed_by_merge"]), said(["vip"]), said([]), said(["auto_closed_no_reply"]), said(None)], ["fail", "pass", "pass", "fail", "blocked"])
 
@@ -583,7 +583,7 @@ class WhatTheSixthReviewFound(Base):
         def read(status, answer):
             def http(_k, _m, path):
                 if "refunds?" in path: return status, answer
-                return 200, {"id": "re_1", "status": "succeeded", "amount": 50, "charge": "ch_1", "amount_refunded": 50}
+                return 200, {"id": path.split("/")[-1], "status": "succeeded", "amount": 50, "charge": "ch_1", "amount_refunded": 50}
             return run(Ledger(":memory:"), None, {"charge_id": "ch_1", "refund_id": "re_1", "amount": 50}, {**stripe.CONTRACT, "settle_window_s": 0, "max_attempts": 1}, stripe.make_reader(http, "k"))["verdict"]
         self.assertEqual([read(200, {"data": [{}]}), read(200, {"data": [{}, {}]}), read(404, {"data": []}), read(200, {}), read(200, {"data": None}), read(200, {"data": "x"})], ["pass", "fail", *["blocked"] * 4])
 
@@ -716,6 +716,71 @@ class WhatTheSeventhReviewFound(Base):
         for empty in ("refunds/", "charges/"):                    # one of the two answers is enough
             def http(k, method, path): return (200, {}) if empty in path else (200, {"id": "1", "status": "succeeded", "amount": 1, "charge": "1", "amount_refunded": 1, "data": []})
             with self.assertRaises(Blocked, msg=empty): stripe.make_reader(http, "k")(None, claim)
+
+
+class WhatTheEighthReviewFound(Base):
+    def test_an_honest_ledger_is_never_accused(self):
+        for claim, c, how in (({"id": {"type": "refund", "id": "re_1"}}, {}, {}), ({"id": {"z": {"b": 1, "a": 2}, "a": 1}}, {}, {}), ({}, {}, {"actor": True}), ({}, {}, {"actor": 1e20}), ({}, {}, {"independence": True}),
+                              ({}, {}, {"independence": 1}), ({}, {"version": 1.0}, {}), ({}, {"version": 1.1, "owner": 1e20}, {}), ({}, {"version": 3, "owner": 2}, {})):
+            c = make(**c); self.assertEqual(contract.validate(c), [])
+            self.assertEqual((self.go(c, {**CLAIM, **claim}, **how)["verdict"], self.led.changed_rows()), ("pass", []), (claim, c["version"], how))
+
+    def test_a_subject_as_05_wrote_it(self):
+        r = self.go(); as_before_06(self.led)
+        for table in ("run", "event", "verdict"): self.led.db.execute(f"UPDATE {table} SET run_id = '12345678'")
+        self.led.db.execute("UPDATE run SET subject_ref = 'pay:(1,)'"); self.assertEqual(self.led.changed_rows(), [])
+        for table in ("run", "event", "verdict"): self.led.db.execute(f"UPDATE {table} SET run_id = ?", (r["run_id"],))
+        self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+
+    def test_a_contract_loosened_or_renamed_afterwards(self):
+        for body, sql in (({"postconditions": make()["postconditions"][:1]}, None), ({}, "UPDATE {} SET {}id = 'other'"), ({}, "UPDATE {} SET {}version = '9'")):
+            led = self.led = Ledger(":memory:"); r = self.go(); self.assertEqual(led.changed_rows(), []); stored_as(led, make(**body))
+            if sql: [led.db.execute(sql.format(*to)) for to in (("run", "contract_"), ("contract", ""))]
+            self.assertEqual((led.chained(), led.changed_rows()), (True, [r["run_id"]]), (body, sql))
+
+    def test_more_or_less_than_yes(self):
+        for rec, n in ((True, False), (False, True), (True, True), (True, 0)):
+            self.world.fields["r.count"] = rec
+            for op in ("gt", "lt"): self.assertEqual(self.go(make(version=op, postconditions=[{"path": "r.count", "op": op, "value": "{n}"}], forbidden=[]), {**CLAIM, "n": n})["verdict"], "blocked", (rec, op, n))
+        self.assertTrue(core.OPS["eq"](True, True)); self.assertFalse(core.OPS["eq"](True, False))
+
+    def test_the_answer_is_about_another_record(self):
+        from verify import hubspot, intercom, shopify, stripe, zendesk
+        def one(record, **rest): return lambda *a: (200, rest["comments"] if "comments" in rest and "comments" in a[-1] else record)
+        deal = lambda i: {"id": i, "properties": {"dealstage": "closedwon", "amount": "1"}}; chat = lambda i: {"id": i, "state": "closed", "conversation_parts": {"conversation_parts": []}}
+        ticket = lambda i: one({"ticket": {"id": i, "status": "solved", "requester_id": 1}}, comments={"comments": []}); order = lambda i: lambda *a: {"order": {"id": f"gid://shopify/Order/{i}", "refunds": []}}
+        def paid(refund, charge): return lambda _k, _m, path: (200, {"data": []}) if "?" in path else (200, {"id": refund if "refunds/" in path else charge, "status": "succeeded"})
+        for reader, claim in ((lambda i: hubspot.make_reader(one(deal(i))), "deal"), (lambda i: intercom.make_reader(one(chat(i))), "conversation"), (lambda i: zendesk.make_reader(ticket(int(i))), "ticket"), (lambda i: shopify.make_reader(order(i)), "order"),
+                              (lambda i: stripe.make_reader(paid(i, "1"), "k"), "refund_id"), (lambda i: stripe.make_reader(paid("1", i), "k"), "charge_id")):
+            full = {"refund_id": "1", "charge_id": "1", claim: "1"}; reader("1")(None, full)
+            with self.assertRaisesRegex(Blocked, "another record", msg=claim): reader("999")(None, full)
+
+    def test_an_answer_without_its_list(self):
+        from verify import intercom, zendesk
+        read = zendesk.make_reader(lambda _m, path: (200, {} if "comments" in path else {"ticket": {"id": 7, "status": "solved", "requester_id": 1, "tags": []}}))
+        self.assertNotIn("ticket.public_agent_replies", read(None, {"ticket": 7})[0])
+        for parts in ({}, {"conversation_parts": None}, {"conversation_parts": {}}, {"conversation_parts": {"conversation_parts": None}}):
+            with self.assertRaises(Blocked, msg=parts): intercom.make_reader(lambda *a: (200, {"id": "1", "state": "closed", **parts}))(None, {"conversation": "1"})
+
+    def test_money_with_three_decimals(self):
+        from verify import shopify
+        def total(*amounts): return shopify.make_reader(shopify.fake_shopify({"1": [("2", [("REFUND", "SUCCESS", a) for a in amounts])]}))(None, {"order": "1", "refund_id": "2"})[0]["refund.amount"]
+        self.assertEqual([total("10.004"), total("10.10", "20.20"), total("0.1", "0.2")], [10.004, 30.3, 0.3])
+
+    def test_a_subject_nobody_can_fill_in(self):
+        for ref in ("pay:{id", "pay:{}", "pay:{0}", "pay:{id.x}", "pay:{id[0]}", "pay:}"): self.assertIn("subject_ref", contract.validate(make(subject_ref=ref))[0], ref)
+        for ref in ("pay:{id}", "pay", "pay:{id:>8}", "{{x}}{id}"): self.assertEqual(contract.validate(make(subject_ref=ref)), [], ref)
+        with self.assertRaisesRegex(BadClaim, "subject_ref"): self.go(make(subject_ref="pay:{id:d}"))
+        self.assertEqual(self.led.db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
+
+    def test_a_list_within_a_list(self):
+        run_ = lambda i: {"id": i, "name": "t", "run_type": "tool", "inputs": {}, "outputs": {}}
+        self.assertEqual([c["id"] for c in traces.FORMATS["langsmith"]([run_("1"), [run_("2"), [run_("3")]], {"runs": [run_("4")]}])], ["1", "2", "3", "4"])
+
+    def test_odd_lines_do_not_end_the_mcp_server(self):
+        from verify import mcp_server
+        out = io.StringIO(); mcp_server.serve(io.StringIO("\n".join(("5", "[]", '"x"', "null", "[" * 100000, "{", '{"id": 1, "method": "ping"}')) + "\n"), out)
+        said = [json.loads(x) for x in out.getvalue().splitlines()]; self.assertEqual([x.get("error", {}).get("code") for x in said], [-32600] * 4 + [-32700] * 2 + [None]); self.assertEqual(said[-1]["result"], {})
 
 
 class AgainstTheDocs(unittest.TestCase):
@@ -1119,6 +1184,19 @@ class CommandLine(unittest.TestCase):
     def test_errors_nobody_foresaw_are_not_hidden(self):
         for e in (OSError("disk"), sqlite3.OperationalError("disk I/O error")):
             with mock.patch("verify.cli.command", side_effect=e), self.assertRaises(type(e)): cli.main([])
+    def test_the_key_is_never_printed(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led)
+        for key, code in (("top-secret\n", 0), (" top-secret ", 0), ("top\nsecret", 2), ("top-secr\u00e9t", 2), ("\n", 2)):
+            with mock.patch.dict(os.environ, VERIFY_HOSTED_KEY=key), mock.patch("verify.push.push", return_value={"pushed": 0, "head": ""}) as push: got = self.cli("push", self.led, "--to", "https://x.invalid")
+            self.assertEqual(got[0], code, repr(key)); self.assertNotIn("secr", got[1] + got[2])
+            if code: push.assert_not_called()
+            else: push.assert_called_once_with(self.led, "https://x.invalid", "top-secret")
+    def test_a_ledger_that_is_damaged_or_in_use(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led); other = os.path.join(self.d, "other.db"); con = sqlite3.connect(other); con.execute("CREATE TABLE event (x)"); con.commit(); con.close()
+        self.assertEqual(self.cli("ledger", other)[0], 2)
+        for why in ("database is locked", "database disk image is malformed"):
+            with mock.patch("verify.cli.command", side_effect=sqlite3.DatabaseError(why)), contextlib.redirect_stderr(io.StringIO()) as err: self.assertEqual(cli.main([]), 2)
+            self.assertIn(why, err.getvalue())
     def test_an_export_over_the_ledger(self):
         self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0); link = os.path.join(self.d, "link"); os.symlink(self.led, link)
         con = sqlite3.connect(self.led); con.execute("PRAGMA journal_mode=WAL"); con.execute("BEGIN IMMEDIATE"); con.execute("CREATE TABLE IF NOT EXISTS t (x)"); con.commit(); self.assertTrue(os.path.exists(self.led + "-wal"))

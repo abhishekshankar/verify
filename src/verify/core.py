@@ -34,7 +34,7 @@ def _time(v):
 def _pair(a, b, order=False):
     """Two values as numbers or as times of one kind; as they are when only equality is asked. TypeError when that
     would be a guess: a guess can become a false pass."""
-    if a is None or b is None or type(a) is type(b) is bool or (type(a) is type(b) is str and a == b and not order): return a, b
+    if a is None or b is None or (type(a) is type(b) is bool or type(a) is type(b) is str and a == b) and not order: return a, b
     if isinstance(a, bool) or isinstance(b, bool): raise TypeError
     x, y = _number(a), _number(b)
     if x is not None and y is not None:
@@ -111,6 +111,10 @@ def url_id(v):
     """An id from a claim, as one piece of a URL. The actor writes the claim: "123?archived=true" is a question of its own."""
     if isinstance(v, bool) or not isinstance(v, (str, int)) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", str(v)): raise Blocked("the claim holds an id that is none: letters, digits, _ and - only")
     return str(v)
+
+def same_record(answered, asked):
+    """A provider may answer with another record than the one asked for: the one it was merged into, say."""
+    if str(answered) != str(asked): raise Blocked("the answer is about another record than the claim")
 
 def wait_for(headers):
     """Seconds from Retry-After. It can also be a date; then nobody knows how long, and the usual wait counts."""
@@ -303,16 +307,20 @@ class Ledger:
                 if type_ == "action_claimed": claims.setdefault(run_id, p)
                 else: final[run_id] = {**json.loads(p), "seq": seq}
             listed = {r: v for r, *v in self.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json, final_event_seq FROM verdict")}
-            runs = {r: v for r, *v in self.db.execute("""SELECT r.run_id, r.subject_ref, r.actor, c.body_json, c.body_hash, c.owner, c.registered_at FROM run r
+            runs = {r: v for r, *v in self.db.execute("""SELECT r.run_id, r.subject_ref, r.actor, c.body_json, c.body_hash, c.registered_at, c.owner, r.contract_id, r.contract_version FROM run r
                     LEFT JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version""")}
+        def text(v): return v if isinstance(v, str) else self.db.execute("SELECT CAST(? AS TEXT)", (v,)).fetchone()[0]   # as a TEXT column holds it
         def same(run_id):
-            subject, actor, body, body_hash, owner, registered = runs[run_id]
+            subject, actor, body, body_hash, registered, *named = runs[run_id]
             contract, sha = json.loads(body), hashlib.sha256(body.encode()).hexdigest()
-            if (body_hash, owner, subject) != (sha, str(contract["owner"]), contract["subject_ref"].format(**json.loads(claims[run_id]))): return False
+            if [body_hash, *named] != [sha, *(text(contract[k]) for k in ("owner", "id", "version"))]: return False
+            claim = json.loads(claims[run_id])
+            if len(run_id) > 8 and subject != _subject(contract, claim): return False   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
             if run_id not in final and run_id not in listed: return True      # cut off halfway: claimed, and never looked at
             verdict, level, independence, reasons, seq = listed[run_id]
             row = {"verdict": verdict, "level": level, "independence": independence, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
-            return str(final[run_id].get("actor", actor)) == actor and all(row[k] == final[run_id][k] for k in row if k in final[run_id])
+            said = {k: text(v) if k in ("actor", "independence") else v for k, v in final[run_id].items()}
+            return said.get("actor", actor) == actor and all(row[k] == said[k] for k in row if k in said)
         def odd(run_id):
             try: return not same(run_id)
             except (KeyError, IndexError, AttributeError, TypeError, ValueError): return True   # not there, or not what was written
@@ -396,6 +404,10 @@ def claimed(v):
     """The claim fields a check's value takes, also inside a list or an object."""
     if isinstance(v, str): return {v[1:-1]} if v.startswith("{") and v.endswith("}") else set()
     return set().union(*map(claimed, v.values() if isinstance(v, dict) else v)) if isinstance(v, (list, dict)) else set()
+
+def _subject(contract, claim):
+    try: return contract["subject_ref"].format(**claim)
+    except (ValueError, LookupError, TypeError, AttributeError) as e: raise BadClaim(f"subject_ref does not fit this claim ({type(e).__name__})")
 
 def claim_fields(contract):
     """Claim keys the contract needs: {placeholders} in subject_ref and in check values."""
@@ -504,7 +516,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     if missing: raise BadClaim(f"claim is missing {', '.join(missing)} (needed by contract {contract['id']})")   # before any ledger write
     try: json.dumps(claim, ensure_ascii=False).encode()
     except UnicodeEncodeError: raise BadClaim("claim holds text that is not valid Unicode")
-    claim = json.loads(json.dumps(claim))                        # as the ledger will hold it: a tuple or an enum reads otherwise
+    claim = json.loads(json.dumps(json.loads(json.dumps(claim)), sort_keys=True))   # as the ledger will hold it: a tuple or an enum reads otherwise
     # Contract registration, run insertion and the first event are ONE atomic unit (local DB steps only, no IO).
     # Own transaction: rollback discards everything. Caller transaction: a savepoint limits the rollback so
     # unrelated pending caller writes survive; on success the commit includes caller writes (existing behavior).
@@ -514,7 +526,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     try:
         registered = register(ledger, contract); pinned = _before_action(registered, claim)
         ledger.db.execute("INSERT INTO run VALUES (?,?,?,?,?,?)", (run_id, contract["id"], contract["version"],
-                          contract["subject_ref"].format(**claim), actor, now()))
+                          _subject(contract, claim), actor, now()))
         ledger._append(run_id, "action_claimed", claim)       # claim recorded, never used as evidence
         ledger._commit(own, None if own else "verify_start")   # savepoint stays active through the commit
     except BaseException:

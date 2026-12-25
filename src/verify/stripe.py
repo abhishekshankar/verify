@@ -10,7 +10,7 @@ Live keys are refused.
     python3 -I stripe_demo.py --check   # offline check with a fake Stripe
 """
 import os, sys, tempfile, json, base64, urllib.request, urllib.parse, urllib.error, uuid
-from .core import Blocked, Ledger, url_id, verify
+from .core import Blocked, Ledger, same_record, url_id, verify
 
 CONTRACT = {
     "id": "refund.full.stripe", "version": "1.1.0", "owner": "support-ops",
@@ -65,6 +65,8 @@ def make_reader(http, key):
         sc, c = http(key, "GET", f"/charges/{url_id(claim['charge_id'])}")
         sl, rl = http(key, "GET", f"/refunds?charge={url_id(claim['charge_id'])}&limit=10")
         if (sr == 200 and "id" not in r) or (sc == 200 and "id" not in c): raise Blocked("the answer holds no refund or no charge")
+        if sr == 200: same_record(r["id"], claim["refund_id"])
+        if sc == 200: same_record(c["id"], claim["charge_id"])
         raw = {"charge.status": c.get("status") if sc == 200 else None,
                "charge.amount_refunded": c.get("amount_refunded") if sc == 200 else None,
                **({"charge.refund_count": len(rl["data"])} if sl == 200 and isinstance(rl.get("data"), list) else {}),   # a list nobody could read is not "no other refund"

@@ -1,5 +1,5 @@
 """Load and validate outcome contracts (JSON). Rules from the outcome contract schema v0.1."""
-import json, re
+import json, re, string
 from . import rest, sql
 from .core import OPS, TARGETS, TEN_YEARS, checks
 
@@ -49,8 +49,11 @@ def validate(c):
     errs = [f"missing field: {f}" for f in REQUIRED if f not in c and not (f == "postconditions" and c.get("any_of"))]
     if errs: return errs
     for f in ("id", "version", "owner", "target_system", "subject_ref", "subject_present"):
-        if f in c and not isinstance(c[f], str) and not (f in ("version", "owner") and type(c[f]) is int): return [f"{f} must be text"]
+        if f in c and not isinstance(c[f], str) and not (f in ("version", "owner") and type(c[f]) in (int, float)): return [f"{f} must be text"]
     if not isinstance(c["scope"], (list, tuple)) or not all(isinstance(p, str) for p in c["scope"]): return ["scope must list the fields that may be read"]
+    try: names = [n for _, n, _, _ in string.Formatter().parse(c["subject_ref"]) if n is not None]
+    except ValueError as e: return [f"subject_ref: {e}"]
+    if any(not n or n.isdecimal() or set(n) & set(".[") for n in names): return ["subject_ref: each {name} must be a claim field"]
     errs = _shape(c)
     if errs: return errs
     if not c.get("postconditions") and not c.get("any_of"): errs.append("postconditions must not be empty (or name the valid end states in any_of)")

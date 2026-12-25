@@ -28,7 +28,7 @@ def _whole(fmt, doc):
 def _list(doc, *keys):
     """The records of an export: a list, one under a known key, or a list of exports."""
     if isinstance(doc, dict): doc = next((doc[k] for k in keys if isinstance(doc.get(k), list)), None) or [doc]
-    elif isinstance(doc, list): doc = [x for d in doc for x in (_list(d, *keys) if isinstance(d, dict) and any(isinstance(d.get(k), list) for k in keys) else [d])]
+    elif isinstance(doc, list): doc = [x for d in doc for x in (_list(d, *keys) if isinstance(d, list) or isinstance(d, dict) and any(isinstance(d.get(k), list) for k in keys) else [d])]
     return [d for d in doc if isinstance(d, dict)] if isinstance(doc, list) else []
 
 def _dict(v): return v if isinstance(v, dict) else {}

@@ -11,7 +11,7 @@ Docs:
   https://developers.intercom.com/docs/references/rest-api/errors/rate-limiting
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, url_id, verify, wait_for
+from .core import Blocked, Ledger, same_record, url_id, verify, wait_for
 
 API_VERSION = "2.17"   # pinned; bump deliberately after reading the changelog
 
@@ -44,8 +44,9 @@ def ic_http(token):
 def make_reader(http):
     def reader(_unused, claim):
         st, d = http("GET", f"/conversations/{url_id(claim['conversation'])}?display_as=plaintext")
-        if st == 200 and "state" not in d: raise Blocked("the answer holds no conversation")
-        parts = d.get("conversation_parts", {}).get("conversation_parts", []) if st == 200 else []
+        if st == 200 and ("state" not in d or not isinstance((d.get("conversation_parts") or {}).get("conversation_parts"), list)): raise Blocked("the answer holds no conversation")
+        if st == 200: same_record(d.get("id"), claim["conversation"])
+        parts = d["conversation_parts"]["conversation_parts"] if st == 200 else []
         replies = sum(1 for p in parts if p.get("part_type") == "comment"
                       and (p.get("author") or {}).get("type") in ("admin", "bot"))
         raw = {"conversation.exists": st == 200, "conversation.state": d.get("state"),
@@ -62,7 +63,7 @@ def fake_intercom(convs):
         c = convs.get(path.split("/")[2].split("?")[0])
         if c is None: return 404, {}
         if c == "429": raise Blocked("intercom HTTP 429", retry_after=0)
-        return 200, {"state": c[0], "snoozed_until": c[1], "conversation_parts": {"conversation_parts": [
+        return 200, {"id": path.split("/")[2].split("?")[0], "state": c[0], "snoozed_until": c[1], "conversation_parts": {"conversation_parts": [
             {"part_type": pt, "author": {"type": at}} for pt, at in c[2]]}}
     return http
 

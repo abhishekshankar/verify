@@ -35,24 +35,29 @@ def _held_then(ledger, run_id, contract):
 
 def standing(ledger, run_ids=None):
     """One dict per verified run, oldest first: the verdict as it was, and what holds now."""
+    with ledger.snapshot(): return _standing(ledger, run_ids)
+
+def _standing(ledger, run_ids):
     out = []
     events = {}
     one = next(iter(run_ids)) if run_ids is not None and len(run_ids) == 1 else None      # a re-check asks for one run: do not read the rest
     for run_id, type_, at, payload in ledger.db.execute(f"SELECT run_id, type, at, payload_json FROM event {'WHERE run_id = ?' if one else ''} ORDER BY seq", (one,) if one else ()):
-        if type_ in CHANGES or type_ in ("verdict_final", "recheck_blocked", "human_ack"): events.setdefault(run_id, []).append((type_, at, json.loads(payload)))
-    rows = ledger.db.execute(f"""SELECT v.run_id, v.verdict, v.level_reached, v.independence, v.reasons_json, r.contract_id, r.contract_version, r.subject_ref, r.actor, r.started_at, c.body_json
+        if type_ in CHANGES or type_ in ("action_claimed", "verdict_final", "recheck_blocked", "human_ack"): events.setdefault(run_id, []).append((type_, at, json.loads(payload)))
+    rows = ledger.db.execute(f"""SELECT v.run_id, v.verdict, v.level_reached, v.independence, v.reasons_json, r.contract_id, r.contract_version, r.subject_ref, r.actor, c.body_json
                                 FROM verdict v JOIN run r ON r.run_id = v.run_id JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version {'WHERE v.run_id = ?' if one else ''} ORDER BY v.final_event_seq""", (one,) if one else ()).fetchall()
-    for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
+    for run_id, verdict, level, independence, reasons, cid, version, subject, actor, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
         # What the events say counts, for they are chained; the table next to them is only for listing
         first = next((p for t, _, p in events.get(run_id, []) if t == "verdict_final"), {})
-        verdict, level, independence, reasons = (first.get(k, v) for k, v in (("verdict", verdict), ("level", level), ("independence", independence), ("reasons", json.loads(reasons))))
+        started = next((at for t, at, _ in events.get(run_id, []) if t == "action_claimed"), None)
+        verdict, level, independence, actor, reasons = (first.get(k, v) for k, v in (("verdict", verdict), ("level", level), ("independence", independence), ("actor", actor), ("reasons", [])))
         contract, now, since, last, why, history, blocked, acks, final, state = stored_contract(body), verdict, None, None, reasons, [], None, [], {}, None
         attribution, held_before, lasted, wrong = None, verdict in ("pass", "fail"), False, False
         if not held_before and "level" not in first and contract.get("preconditions"): held_before = _held_then(ledger, run_id, contract)
         stable = contract.get("stable_for_s")
         for type_, at, p in events.get(run_id, []):
             held_before = held_before or p.get("preconditions_held", False)
+            if type_ == "action_claimed": continue
             if type_ == "verdict_final": since, final, state, attribution = at, p, p.get("end_state"), p.get("attribution")
             elif type_ == "human_ack": acks.append({"at": at, **p})
             elif type_ == "recheck_blocked": blocked = at
@@ -94,7 +99,7 @@ def _kind(earlier, was, now, moved):
 
 def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None):
     """Read the record of one run again. Returns {type, was, now, reasons}. The verdict itself stays as it is."""
-    stored = ledger.db.execute("SELECT c.body_json FROM contract c JOIN run r ON c.id = r.contract_id AND c.version = r.contract_version WHERE r.run_id = ?", (run_id,)).fetchone()
+    stored = ledger.db.execute("SELECT c.body_json, c.body_hash FROM contract c JOIN run r ON c.id = r.contract_id AND c.version = r.contract_version WHERE r.run_id = ?", (run_id,)).fetchone()
     for _ in range(3):
         before = standing(ledger, {run_id})
         if not before: raise ValueError(f"no verdict for run {run_id}")
@@ -103,7 +108,7 @@ def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None
         earlier = {before[0]["verdict"], *(x for h in history for x in (h["was"], h["now"]))}
         claim = ledger.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'action_claimed' ORDER BY seq LIMIT 1", (run_id,)).fetchone()[0]
         contract = stored_contract(stored[0])
-        if before[0]["contract_sha256"] not in (None, hashlib.sha256(stored[0].encode()).hexdigest()): r = {"verdict": "blocked", "reasons": ["the contract in this ledger is not the one the verdict was given with"]}
+        if (before[0]["contract_sha256"] or stored[1]) != hashlib.sha256(stored[0].encode()).hexdigest(): r = {"verdict": "blocked", "reasons": ["the contract in this ledger is not the one the verdict was given with"]}
         else: r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), contract, reader, again=True, pre_held=before[0]["preconditions_held"], raw_dir=raw_dir)
         now = r["verdict"]
         said = {k: r[k] for k in ("end_state", "attribution", "preconditions_held") if k in r}
@@ -134,8 +139,9 @@ def acknowledge(ledger, run_id, by, note=""):
 
 def report(ledger):
     """Claimed against verified, never as one number: each target has its own score, with the number of cases next to it."""
-    rows = standing(ledger)
-    claimed = ledger.db.execute("SELECT COUNT(*) FROM run").fetchone()[0]
+    with ledger.snapshot():
+        rows = standing(ledger)
+        claimed = ledger.db.execute("SELECT COUNT(DISTINCT run_id) FROM event WHERE type = 'action_claimed'").fetchone()[0]
     def share(k, n): return {"right": k, "of": n, "range_95": interval(k, n)}
     passed, kept = [r for r in rows if r["verdict"] == "pass"], [r for r in rows if r["holds"]]
     timed = [r for r in rows if r["sustained"] is not None and (r["holds"] or r["suspended"])]

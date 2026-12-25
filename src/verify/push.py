@@ -2,7 +2,8 @@
 
     verify push ledger.db --to https://ledger.example.com   (API key only from env VERIFY_HOSTED_KEY)
 """
-import json, os, sqlite3, sys, urllib.request
+import json, urllib.request
+from .core import Ledger
 
 def _call(base, key, method, path, body=None):
     req = urllib.request.Request(base.rstrip("/") + path, method=method, data=json.dumps(body).encode() if body is not None else None,
@@ -10,16 +11,19 @@ def _call(base, key, method, path, body=None):
     with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
 
 def push(ledger_path, base, key, batch=500):
-    db = sqlite3.connect(f"file:{ledger_path}?mode=ro", uri=True)
+    led = Ledger(ledger_path); db = led.db
     cols = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash", "prev_hash", "hash"]
-    events = [dict(zip(cols, r)) for r in db.execute(f"SELECT {','.join(cols)} FROM event ORDER BY seq")]
+    rcols = ["run_id", "contract_id", "contract_version", "subject_ref", "actor", "started_at"]
+    vcols = ["run_id", "verdict", "level_reached", "independence", "reasons_json"]
+    with led.snapshot():
+        if not led.verify_chain(): raise ValueError(f"{ledger_path} was changed after it was written (see `verify ledger {ledger_path}`). Nothing was sent")
+        events = [dict(zip(cols, r)) for r in db.execute(f"SELECT {','.join(cols)} FROM event ORDER BY seq")]
+        runs = {r[0]: dict(zip(rcols, r)) for r in db.execute(f"SELECT {','.join(rcols)} FROM run")}
+        verdicts = {r[0]: dict(zip(vcols, r)) for r in db.execute(f"SELECT {','.join(vcols)} FROM verdict")}
+    db.close()
     head = _call(base, key, "GET", "/v1/verify-chain")["head"]
     start = 0 if head == "" else next((i + 1 for i, e in enumerate(events) if e["hash"] == head), None)
     if start is None: raise RuntimeError(f"server head {head} not found in local ledger: different chain")
-    rcols = ["run_id", "contract_id", "contract_version", "subject_ref", "actor", "started_at"]
-    runs = {r[0]: dict(zip(rcols, r)) for r in db.execute(f"SELECT {','.join(rcols)} FROM run")}
-    vcols = ["run_id", "verdict", "level_reached", "independence", "reasons_json"]
-    verdicts = {r[0]: dict(zip(vcols, r)) for r in db.execute(f"SELECT {','.join(vcols)} FROM verdict")}
     seen = {e["run_id"] for e in events[:start]}            # runs already on the server
     sent = 0
     for i in range(start, len(events), batch):

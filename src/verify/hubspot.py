@@ -38,7 +38,7 @@ def hs_http(token):
 def make_reader(http):
     def reader(_unused, claim):
         st, d = http("GET", f"/crm/v3/objects/deals/{url_id(claim['deal'])}?properties=dealstage,amount&associations=companies")
-        p = d.get("properties", {}) if st == 200 else {}
+        p = d["properties"] if st == 200 else {}                 # an answer without it says nothing about the deal
         # HubSpot v3 lists one company twice (deal_to_company + deal_to_company_unlabeled): dedupe, keep order
         companies = list(dict.fromkeys(a["id"] for a in d.get("associations", {}).get("companies", {}).get("results", []))) if st == 200 else []
         amt = p.get("amount")

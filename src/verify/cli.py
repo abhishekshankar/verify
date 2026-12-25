@@ -19,7 +19,7 @@
   verify demo {local,stripe,zendesk}
   verify selfcheck
 """
-import json, os, sqlite3, sys
+import http.client, json, os, sqlite3, sys, urllib.error
 from datetime import datetime, timedelta, timezone
 from . import after, contract, hubspot, intercom, local, rest, shopify, sql, stripe, traces, trial, zendesk
 from . import __version__
@@ -108,7 +108,7 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
         rows = [r for r in rows if r["run_id"] in run_ids]
     if days is not None:
         since = (datetime.now(timezone.utc) - timedelta(days=min(days, 36500))).isoformat()
-        rows = [r for r in rows if r["started_at"] >= since]
+        rows = [r for r in rows if r["started_at"] is None or r["started_at"] >= since]
     if only_due:
         wanted = set(after.due(led)); rows = [r for r in rows if r["run_id"] in wanted or (r["suspended"] and r["sustained"] is not None)]   # what is gone is reported until it is back
     bad = 0
@@ -124,6 +124,7 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
             except Exception as e: led._rollback(); got = {"type": "not_read", "was": r["now"], "now": r["now"], "reasons": [BROKE.format(type(e).__name__)]}
         bad += (r["holds"] or r["suspended"] or got["was"] == "pass") and (got["now"] != "pass" or got["type"] in ("recheck_blocked", "not_read"))
         print(json.dumps({"run_id": r["run_id"], "subject": r["subject"], "verdict": r["verdict"], **got}))
+        if correction and got["type"] in ("recheck_blocked", "not_read"): print("# the correction was not written down, because the record could not be read: give it again when it can be", file=sys.stderr)
     print(f"# {len(rows)} read again, {bad} of the passes no longer hold or could not be read", file=sys.stderr)
     return 1 if bad else 0
 
@@ -133,7 +134,7 @@ def try_contract(contract_path, example=None, ledger_path=None, run_id=None):
     if example:
         try:
             with open(example, encoding="utf-8") as f: e = json.load(f)
-        except ValueError as x: print(f"error: {example}: not JSON ({x})", file=sys.stderr); return 2
+        except (ValueError, RecursionError) as x: print(f"error: {example}: not JSON ({x})", file=sys.stderr); return 2
         claim, fields = (e.get("claim"), e.get("fields")) if isinstance(e, dict) else (None, None)
     else:
         led = Ledger(ledger_path)
@@ -151,7 +152,7 @@ def try_contract(contract_path, example=None, ledger_path=None, run_id=None):
 
 
 def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
-    try: calls = traces.load(fmt, path)
+    try: calls = traces.load(fmt, path, lambda text: print(f"# {text}", file=sys.stderr))
     except (ValueError, RecursionError) as e: print(f"error: {path}: {e}", file=sys.stderr); return 2
     if not map_path:
         tools = {}
@@ -162,7 +163,7 @@ def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
     try:
         with open(map_path, encoding="utf-8") as f: mapping = json.load(f)
         found, left = traces.claims(calls, mapping, fmt)
-    except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
+    except (ValueError, RecursionError) as e: print(f"error: {e}", file=sys.stderr); return 2
     unknown = sorted({m["tool"] for m in (mapping if isinstance(mapping, list) else [mapping])} - {c["tool"] for c in calls})
     if unknown: print(f"# no call of {', '.join(unknown)} in this export: is the name right?", file=sys.stderr)
     mapped = len(found)
@@ -241,6 +242,7 @@ def later(a):
         return recheck(first, o.get("run"), int(o["days"]) if "days" in o else None, "due" in o, o.get("correction"), o.get("raw"))
     if name == "report":
         led = Ledger(first)
+        if not led.verify_chain(): print(f"# this ledger was changed after it was written: see `verify ledger {first}`", file=sys.stderr)
         if "rows" in o:
             with open(o["rows"], "x", encoding="utf-8") as f: f.writelines(json.dumps(r) + "\n" for r in after.standing(led))
         print(json.dumps(after.report(led), indent=1))
@@ -251,8 +253,8 @@ def later(a):
         except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
         return 0
     if name == "register":
-        led = Ledger(o.get("ledger", "verify.db")); led._begin_writer()
-        try: at = register(led, contract.load(first))
+        c = contract.load(first); led = Ledger(o.get("ledger", "verify.db")); led._begin_writer()
+        try: at = register(led, c)
         except BadClaim as e: led._rollback(); print(f"error: {e}", file=sys.stderr); return 2
         led._commit(); print(f"registered {at}")
         return 0
@@ -264,7 +266,7 @@ def later(a):
         try:
             with open(more[0], encoding="utf-8") as f: history = [json.loads(line) for line in f if line.strip()]
             r = trial.backtest(c, history)
-        except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
+        except (ValueError, RecursionError) as e: print(f"error: {e}", file=sys.stderr); return 2
         print(json.dumps(r, indent=1))
         return 1 if not history or (r["against_people"] or {}).get("passed_but_bad") else 0
     if first not in traces.FORMATS or ("map" not in o and o): return None
@@ -273,10 +275,15 @@ def later(a):
 
 def main(argv=None):
     try: return command(sys.argv[1:] if argv is None else argv)
-    except contract.BadContract as e: print(f"error: {e}", file=sys.stderr); return 2
+    except contract.BadContract as e: why = e
+    except json.JSONDecodeError as e: why = f"not JSON: {e}"
     except OSError as e:
         if not e.filename: raise
-        print(f"error: {e.filename}: {e.strerror}", file=sys.stderr); return 2
+        why = f"{e.filename}: {e.strerror}"
+    except sqlite3.DatabaseError as e:
+        if str(e) not in ("file is not a database", "unable to open database file", "attempt to write a readonly database"): raise
+        why = f"the ledger: {e}"
+    print(f"error: {why}", file=sys.stderr); return 2
 
 
 def command(a):
@@ -286,6 +293,8 @@ def command(a):
         if old and not os.path.exists(a[at]): print(f"error: no ledger at {a[at]}", file=sys.stderr); return 2
     if a[:2] == ["ledger", "export"] and len(a) in (3, 4):
         led = Ledger(a[2])                                       # first: an export that is there stays when this fails
+        if len(a) == 4 and any(os.path.exists(p) and os.path.exists(a[3]) and os.path.samefile(p, a[3]) for p in (a[2], a[2] + "-wal", a[2] + "-shm")):
+            print(f"error: {a[3]} is the ledger itself: name another file", file=sys.stderr); return 2
         out = open(a[3], "w") if len(a) == 4 else sys.stdout
         head = led.export(out)
         if out is not sys.stdout: out.close(); print(f"chain head {head}")
@@ -310,19 +319,23 @@ def command(a):
         from .push import push
         key = os.environ.get("VERIFY_HOSTED_KEY")
         if not key: print("error: set VERIFY_HOSTED_KEY", file=sys.stderr); return 2
-        r = push(a[1], a[3], key); print(f"pushed {r['pushed']} events, head {r['head']}"); return 0
+        try: r = push(a[1], a[3], key)
+        except urllib.error.HTTPError as e: print(f"error: {e.url} answered {e.code} {e.reason}", file=sys.stderr); return 2
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as e: print(f"error: {e}", file=sys.stderr); return 2
+        except (LookupError, TypeError): print(f"error: {a[3]} does not answer like a ledger", file=sys.stderr); return 2
+        print(f"pushed {r['pushed']} events, head {r['head']}"); return 0
     if a[:1] == ["validate"] and len(a) > 1:
         bad = 0
         for p in a[1:]:
-            errs = contract.validate(json.load(open(p)))
+            errs = contract.validate(contract.read(p))
             print(f"{p}: " + ("ok" if not errs else "INVALID\n  " + "\n  ".join(errs)))
             bad += bool(errs)
         return 1 if bad else 0
     if a[:1] == ["ledger"] and len(a) == 2:
         led = Ledger(a[1])
-        for row in led.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json FROM verdict"):
-            print(*row, sep="  ")
-        ok = led.chained(); odd = led.changed_rows() if ok else []
+        with led.snapshot():
+            for row in led.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json FROM verdict"): print(*row, sep="  ")
+            ok = led.chained(); odd = led.changed_rows() if ok else []
         ok = ok and not odd
         print("hash chain intact:", ok)
         if odd: print(f"the events are as they were written, but the list above says something else about {', '.join(odd[:20])}{', ...' if len(odd) > 20 else ''}", file=sys.stderr)

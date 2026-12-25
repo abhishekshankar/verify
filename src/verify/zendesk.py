@@ -62,6 +62,7 @@ def make_reader(http):
         st, t = http("GET", f"/tickets/{url_id(claim['ticket'])}.json")
         sc, c = http("GET", f"/tickets/{url_id(claim['ticket'])}/comments.json?include=users")
         answer = json.dumps({"ticket": t, "comments": c}, sort_keys=True)
+        if st == 200 and "status" not in t["ticket"]: raise Blocked("the answer holds no ticket")
         t = t.get("ticket", {}) if st == 200 else {}
         role = {u["id"]: u.get("role") for u in c.get("users") or []}
         public = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != t.get("requester_id")] if sc == 200 else []

@@ -1,5 +1,5 @@
 """0.6: what happens after the verdict, whether a contract is any good, and claims from other tools' traces. Offline."""
-import base64, contextlib, io, json, os, sqlite3, sys, tempfile, unittest
+import base64, contextlib, enum, hashlib, io, json, os, sqlite3, sys, tempfile, threading, unittest, urllib.error
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
@@ -42,6 +42,11 @@ def as_before_06(led):
     for seq, p in led.db.execute("SELECT seq, payload_json FROM event WHERE type = 'verdict_final'").fetchall():
         led.db.execute("UPDATE event SET payload_json = ? WHERE seq = ?", (json.dumps({k: v for k, v in json.loads(p).items() if k in ("verdict", "reasons")}), seq))
     led.db.commit()
+
+def stored_as(led, body):
+    """The contract 1.0.0 as an older version would have stored it, with the hash of that text."""
+    text = json.dumps(body, sort_keys=True)
+    led.db.execute("UPDATE contract SET body_json = ?, body_hash = ? WHERE version = '1.0.0'", (text, hashlib.sha256(text.encode()).hexdigest()))
 
 def exported(led):
     out = io.StringIO(); led.export(out); return out.getvalue()
@@ -556,7 +561,7 @@ class WhatTheFifthReviewFound(Base):
         for k, v in (("attribution", "request id"), ("attribution", {"by": "agent"}), ("attribution", {"method": "causal"}), ("attribution", {"checks": []}), ("attribution", {"method": 3, "checks": []}), ("attribution", ["method", "checks"]), ("attribution", "method of checks"), ("any_of", "either"), ("any_of", ["a"]), ("any_of", [{"checks": []}]), ("any_of", [{"name": "a"}]),
                      ("stable_for_s", "a day"), ("stable_for_s", True), ("pii_fields", {"a": 1}), ("pii_fields", 3)):
             led = Ledger(":memory:"); r = run(led, None, CLAIM, make(), self.world); as_before_06(led); body = json.loads(led.db.execute("SELECT body_json FROM contract").fetchone()[0])
-            led.db.execute("UPDATE contract SET body_json = ?", (json.dumps({**body, k: v}),)); self.assertEqual(after.recheck(led, r["run_id"], self.world)["type"], "reconfirmed", (k, v)); after.report(led)
+            stored_as(led, {**body, k: v}); self.assertEqual(after.recheck(led, r["run_id"], self.world)["type"], "reconfirmed", (k, v)); after.report(led)
             self.assertEqual(traces.never_verified(led, []), []); self.assertNotIn(k, core.stored_contract(json.dumps({**body, k: v})))
         kept = core.stored_contract(json.dumps(make(any_of=[{"name": "a", "checks": []}], stable_for_s=5, pii_fields=["r.x"], attribution={"method": "causal", "checks": []})))
         self.assertLessEqual({"any_of", "stable_for_s", "pii_fields", "attribution"}, set(kept))
@@ -610,7 +615,7 @@ class WhatTheSixthReviewFound(Base):
             body = make()
             if "target" in more: body["postconditions"][0].update(more)
             else: body.update(more)
-            led.db.execute("UPDATE contract SET body_json = ? WHERE version = '1.0.0'", (json.dumps(body, sort_keys=True),))
+            stored_as(led, body)
             self.assertEqual(after.recheck(led, r["run_id"], self.world)["type"], "reconfirmed", more)
             s, got = after.standing(led, {r["run_id"]})[0], after.report(led); self.assertEqual((s["sustained"], s["lasted"], got["claimed"], s["not_scored"]), (None, None, 2, []), more)
             self.assertNotIn("durable_effect", got["targets"])
@@ -649,6 +654,68 @@ class WhatTheSixthReviewFound(Base):
         got = after.recheck(led, rid, self.world); self.assertEqual((got["type"], self.world.reads), ("recheck_blocked", reads)); self.assertIn("not the one the verdict was given with", got["reasons"][0])
         led, rid = changed("SELECT 1"); as_before_06(led); led.db.execute("UPDATE verdict SET level_reached = 'L3'"); self.assertEqual(led.changed_rows(), []); self.assertFalse(led.verify_chain())     # 0.5 did not write that down; and this test edits the events
         led.db.execute("UPDATE verdict SET verdict = 'pass'"); self.assertEqual(len(led.changed_rows()), 2)
+
+
+class WhatTheSeventhReviewFound(Base):
+    def ledger(self):
+        """A pass, a fail and a claim whose check was cut off, in a file."""
+        d = tempfile.TemporaryDirectory(); self.addCleanup(d.cleanup); led = Ledger(os.path.join(d.name, "v.db")); self.addCleanup(led.db.close)
+        run(led, None, CLAIM, make(), self.world, actor="bot"); self.world.fields = {**GOOD, "r.state": "open"}; run(led, None, {**CLAIM, "id": "2"}, make(), self.world)
+        with self.assertRaises(KeyboardInterrupt): run(led, None, {**CLAIM, "id": "cut"}, make(), mock.Mock(side_effect=KeyboardInterrupt))
+        self.assertTrue(led.verify_chain()); return led
+
+    def test_every_table_is_compared(self):
+        cut = "run_id NOT IN (SELECT run_id FROM verdict)"
+        for sql in (f"DELETE FROM run WHERE {cut}", f"UPDATE run SET subject_ref = 'pay:9' WHERE {cut}", "UPDATE run SET actor = 'somebody'", "INSERT INTO run SELECT 'made-up', contract_id, contract_version, subject_ref, actor, started_at FROM run LIMIT 1",
+                    "UPDATE contract SET registered_at = '2001-01-01T00:00:00+00:00'", "UPDATE contract SET owner = 'somebody'", "UPDATE contract SET body_hash = 'x'", "UPDATE contract SET body_json = '{'",
+                    "UPDATE verdict SET final_event_seq = 1", "UPDATE verdict SET reasons_json = 'no JSON'", "DELETE FROM verdict"):
+            led = self.ledger(); before = after.report(led); led.db.execute(sql); led.db.commit(); self.assertFalse(led.verify_chain(), sql); self.assertTrue(led.chained())
+            if "body_json" not in sql: got = after.report(led); self.assertEqual(got["claimed"], 3, sql)
+            if "reasons_json" in sql or "seq" in sql: self.assertEqual(got, before)
+        # a verdict for the claim whose check was cut off
+        led = self.ledger(); led.db.execute(f"INSERT INTO verdict SELECT (SELECT run_id FROM run WHERE {cut}), verdict, level_reached, independence, reasons_json, final_event_seq FROM verdict LIMIT 1"); led.db.commit()
+        self.assertFalse(led.verify_chain())
+        # when it was claimed comes from the event too
+        led = self.ledger(); led.db.execute("UPDATE run SET started_at = '2001-01-01T00:00:00+00:00'"); led.db.commit()
+        self.assertTrue(all(s["started_at"] > "2026" for s in after.standing(led)))
+
+    def test_an_older_run_with_a_changed_contract(self):
+        r = self.go(); as_before_06(self.led); self.led.db.execute("UPDATE contract SET body_json = replace(body_json, 'paid', 'open')"); self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+        self.assertEqual(self.again(r)["type"], "recheck_blocked")
+
+    def test_claims_of_python_callers(self):
+        class S(str, enum.Enum): X = "abc"
+        for id_ in (("a", 1), ["a", 1], S.X, {1: 2}, 1e16, True, 7): self.assertEqual((self.go(claim={**CLAIM, "id": id_})["verdict"], self.led.changed_rows()), ("pass", []), id_)
+        self.go(make(version=2, owner=7)); self.go(actor=5); self.assertEqual(self.led.changed_rows(), [])
+        self.assertEqual(contract.validate(make(version=2, owner=7)), []); self.assertEqual(len(self.go()["run_id"]), 16)
+
+    def test_somebody_else_writes_meanwhile(self):
+        led = self.ledger(); path = led.db.execute("PRAGMA database_list").fetchone()[2]; self.world.fields = dict(GOOD); real, looks = Ledger.chained, []
+        def between(self_):                                       # a whole run comes in after the events were read and before the tables are
+            ok = real(self_); t = threading.Thread(target=lambda: run(Ledger(path), None, CLAIM, make(), self.world)); t.start(); t.join(); looks.append(ok); return ok
+        with mock.patch.object(Ledger, "chained", between): self.assertTrue(led.verify_chain())
+        with led.snapshot():
+            n = after.report(led)["claimed"]; t = threading.Thread(target=lambda: run(Ledger(path), None, CLAIM, make(), self.world)); t.start(); t.join(); self.assertEqual(after.report(led)["claimed"], n)
+        self.assertFalse(led.db.in_transaction); self.assertEqual((looks, after.report(led)["claimed"]), ([True], n + 1)); self.assertTrue(led.verify_chain())
+        steps = []; led.db.set_trace_callback(steps.append); led.changed_rows(); after.standing(led); after.report(led)
+        self.assertEqual([s for s in steps if s in ("BEGIN", "ROLLBACK")], ["BEGIN", "ROLLBACK"] * 3)
+        led.db.execute("BEGIN"); led.verify_chain(); after.report(led); self.assertTrue(led.db.in_transaction)      # somebody's own transaction stays open
+
+    def test_a_changed_ledger_is_not_pushed(self):
+        from verify.push import push
+        led = self.ledger(); path = led.db.execute("PRAGMA database_list").fetchone()[2]; led.db.execute("UPDATE verdict SET verdict = 'pass', reasons_json = '[]'"); led.db.commit()
+        with mock.patch("verify.push._call") as call, self.assertRaisesRegex(ValueError, "Nothing was sent"): push(path, "https://x.invalid", "k")
+        call.assert_not_called()
+
+    def test_an_answer_that_holds_no_record(self):
+        from verify import hubspot, intercom, shopify, stripe, zendesk
+        claim = {"refund_id": "1", "charge_id": "1", "ticket": 1, "deal": "1", "conversation": "1", "order": "1"}
+        for d in ({}, {"status": "maintenance"}, {"error": "try later"}):
+            for reader in (stripe.make_reader(lambda *a: (200, d), "k"), zendesk.make_reader(lambda *a: (200, d)), hubspot.make_reader(lambda *a: (200, d)), intercom.make_reader(lambda *a: (200, d)), shopify.make_reader(lambda *a: d)):
+                with self.assertRaises((Blocked, LookupError), msg=(reader, d)): reader(None, claim)
+        for empty in ("refunds/", "charges/"):                    # one of the two answers is enough
+            def http(k, method, path): return (200, {}) if empty in path else (200, {"id": "1", "status": "succeeded", "amount": 1, "charge": "1", "amount_refunded": 1, "data": []})
+            with self.assertRaises(Blocked, msg=empty): stripe.make_reader(http, "k")(None, claim)
 
 
 class AgainstTheDocs(unittest.TestCase):
@@ -1018,6 +1085,62 @@ class CommandLine(unittest.TestCase):
         self.world.fields["r.amount"] = 5
         self.assertEqual(self.cli("check-batch", self.c, out, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 0)
         self.assertEqual(self.cli("traces", "langsmith", self.put("n.json", []))[0], 1)
+    def test_a_page_that_is_missing(self):
+        run_ = EXPORTS["langsmith"][0]; page = lambda n: {"runs": [run_], "cursors": {"next": n}}
+        for doc, code in ([page("x")], 2), ([page(None), page("x")], 2), ([page("x"), page(None)], 1), ([{"object": "list", "data": [], "has_more": True}], 2), ([page(None)], 1):
+            got = self.cli("traces", "langsmith", self.put("p.json", doc)); self.assertEqual((got[0], "name a next one" in got[2]), (code, code == 1 and len(doc) == 2), doc)
+        h = EXPORTS["temporal"]["events"]; cut = {"events": h[:4], "nextPageToken": "x"}
+        for doc in (cut, [cut, {"events": h[4:]}]): got = self.cli("traces", "temporal", self.put("h.json", doc)); self.assertEqual(got[0], 2); self.assertIn("put their events in one list", got[2])
+        self.assertIn("cursor", self.cli("traces", "braintrust", self.put("b.json", {**EXPORTS["braintrust"], "cursor": "x"}))[2])
+    def test_line_ends_in_a_text(self):
+        calls = [{**EXPORTS["langsmith"][0]["child_runs"][0], "id": str(n), "inputs": {"note": "a\u2028b\u0085c"}} for n in range(2)]; p = os.path.join(self.d, "u.jsonl")
+        with open(p, "w", encoding="utf-8") as f: f.writelines(json.dumps(c, ensure_ascii=False) + "\r\n" for c in calls)
+        self.assertEqual(json.loads(self.cli("traces", "langsmith", p)[1])["calls"], 2)
+    def test_no_traceback_for_an_odd_file(self):
+        Ledger(self.led); bad = [self.put(f"o{n}.json", v) for n, v in enumerate((5, None, [], "x", *({**make(), k: v} for k, v in (("scope", 5), ("scope", [["a"]]), ("id", ["a"]), ("version", None), ("owner", {}), ("subject_present", ["r.found"]), ("subject_ref", 5)))
+                                                                                 , make(postconditions=[{"path": ["r.state"], "op": "eq", "value": 1}]), make(postconditions=[{"path": "r.state", "op": ["eq"], "value": 1}])))]
+        for name, raw in (("u16", json.dumps(make()).encode("utf-16")), ("latin", '{"id": "\u00f6"}'.encode("latin-1")), ("deep", b"[" * 200000)):
+            bad.append(os.path.join(self.d, name))
+            with open(bad[-1], "wb") as f: f.write(raw)
+        for p in bad:
+            self.assertIn(self.cli("validate", p)[0], (1, 2), p)
+            for a in (("lint", p), ("register", p, "--ledger", self.led)): self.assertEqual(self.cli(*a)[0], 2, a)
+        self.assertEqual(self.cli("try", self.c, "--example", bad[-1])[0], 2); self.assertEqual(self.cli("backtest", self.c, bad[-1])[0], 2)
+        bom = os.path.join(self.d, "bom.json")
+        with open(bom, "w", encoding="utf-8-sig") as f: json.dump(make(), f)
+        self.assertEqual((self.cli("validate", bom)[0], self.cli("lint", bom)[0]), (0, 0))
+        t = self.put("t.jsonl", EXPORTS["langsmith"], True)
+        with open(bom, "w", encoding="utf-8-sig") as f: json.dump(EXPORTS["langsmith"], f)
+        self.assertEqual(self.cli("traces", "langsmith", bom)[1], self.cli("traces", "langsmith", self.put("no-bom.json", EXPORTS["langsmith"]))[1])
+        for m in (5, None, [[]], ["x"]): self.assertEqual(self.cli("traces", "langsmith", t, "--map", self.put("m.json", m))[0], 2, m)
+        for doc in ({"resourceSpans": [{"scopeSpans": 5}]}, {"resourceSpans": [{"scopeSpans": [{"spans": ["x"]}]}]}): self.assertEqual(self.cli("traces", "openinference", self.put("s.json", doc))[0], 2, doc)
+        for no in (t, self.d):
+            for a in (("ledger", no), ("report", no), ("recheck", no), ("ledger", "export", no)): self.assertEqual(self.cli(*a)[0], 2, a)
+    def test_errors_nobody_foresaw_are_not_hidden(self):
+        for e in (OSError("disk"), sqlite3.OperationalError("disk I/O error")):
+            with mock.patch("verify.cli.command", side_effect=e), self.assertRaises(type(e)): cli.main([])
+    def test_an_export_over_the_ledger(self):
+        self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0); link = os.path.join(self.d, "link"); os.symlink(self.led, link)
+        con = sqlite3.connect(self.led); con.execute("PRAGMA journal_mode=WAL"); con.execute("BEGIN IMMEDIATE"); con.execute("CREATE TABLE IF NOT EXISTS t (x)"); con.commit(); self.assertTrue(os.path.exists(self.led + "-wal"))
+        for out in (self.led, link, self.led + "-wal"): self.assertEqual(self.cli("ledger", "export", self.led, out)[0], 2, out)
+        con.close()
+        self.assertEqual(self.cli("ledger", self.led)[0], 0); out = os.path.join(self.d, "a.jsonl"); self.assertEqual([self.cli("ledger", "export", self.led, out)[0] for _ in "12"], [0, 0]); self.assertEqual(self.cli("ledger", "verify", out)[0], 0)
+    def test_a_push_that_fails_says_why(self):
+        Ledger(self.led); no = urllib.error.HTTPError("https://x.invalid/v1", 401, "Unauthorized", {}, io.BytesIO(b""))
+        with mock.patch.dict(os.environ, {"VERIFY_HOSTED_KEY": "k"}):
+            for e, said in ((no, "401 Unauthorized"), (urllib.error.URLError("refused"), "refused"), (TimeoutError("timed out"), "timed out"), (ValueError("no JSON"), "no JSON"), (KeyError("head"), "does not answer like a ledger")):
+                with mock.patch("verify.push._call", side_effect=e): code, _, err = self.cli("push", self.led, "--to", "https://x.invalid"); self.assertEqual(code, 2); self.assertIn(said, err); self.assertNotIn("Traceback", err)
+    def test_a_ledger_that_was_damaged(self):
+        self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0)
+        led = Ledger(self.led)
+        for sql, said in (("DELETE FROM event WHERE type = 'action_claimed'", "not_read"), ("UPDATE event SET payload_json = '{'", "not JSON")):      # it is named, not passed over
+            led.db.execute(sql); led.db.commit(); code, out, err = self.cli("recheck", self.led, "--days", "1"); self.assertNotEqual(code, 0); self.assertIn(said, out + err)
+    def test_a_correction_that_was_not_written_down(self):
+        self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0); rid = after.standing(Ledger(self.led))[0]["run_id"]; self.world.fields = Blocked("down")
+        self.assertIn("was not written down", self.cli("recheck", self.led, "--run", rid, "--correction", "wrong account")[2])
+    def test_a_report_on_a_changed_ledger_says_so(self):
+        self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0); self.assertEqual(self.cli("report", self.led)[2], "")
+        led = Ledger(self.led); led.db.execute("UPDATE verdict SET verdict = 'fail'"); led.db.commit(); self.assertIn("was changed", self.cli("report", self.led)[2])
 
 
 if __name__ == "__main__": unittest.main()

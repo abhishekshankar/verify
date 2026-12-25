@@ -17,11 +17,13 @@ from .core import claim_fields, stored_contract
 from .rest import ABSENT, point
 
 
-def _whole(doc):
-    """An answer of an API can be one page of many. Pages put together in a list are whole when one of them is the last."""
-    pages = [(d.get("next_cursor") or d.get("nextPageToken") or (d["cursors"].get("next") if isinstance(d.get("cursors"), dict) else None))
-             for d in (doc if isinstance(doc, list) else [doc]) if isinstance(d, dict) and {"next_cursor", "nextPageToken", "cursors"} & set(d)]
-    if pages and all(pages): raise ValueError("there are more pages than this one, so claims on them would be missed. Fetch them all, and put the answers in one JSON list")
+def _whole(fmt, doc):
+    """An answer of an API can be one page of many. In a list of pages the last one must not name a next. Returns how many do."""
+    more = [bool(d.get("next_cursor") or d.get("nextPageToken") or d.get("has_more") is True or _dict(d.get("cursors")).get("next")) for d in (doc if isinstance(doc, list) else [doc]) if isinstance(d, dict)]
+    if fmt == "temporal" and any(more): raise ValueError("there are more pages of this history, so claims on them would be missed. Fetch them all, and put their events in one list: {\"events\": [...]}")
+    if fmt == "braintrust" and any(_dict(d).get("cursor") for d in (doc if isinstance(doc, list) else [doc])): return 1   # it is there on the last page too
+    if more and more[-1]: raise ValueError("there are more pages than this one, so claims on them would be missed. Fetch them all, and put the answers in one JSON list, in their order")
+    return sum(more)
 
 def _list(doc, *keys):
     """The records of an export: a list, one under a known key, or a list of exports."""
@@ -152,13 +154,16 @@ def temporal(doc):
 FORMATS = {"langsmith": langsmith, "braintrust": braintrust, "openinference": openinference, "openai-agents": openai_agents, "temporal": temporal}
 
 
-def load(fmt, path):
-    """The tool calls of an export: one JSON document, or one JSON object per line."""
-    with open(path, encoding="utf-8") as f: text = f.read()
+def load(fmt, path, say=lambda text: None):
+    """The tool calls of an export: one JSON document, or one JSON object per line. `say` gets what a person should know."""
+    with open(path, encoding="utf-8-sig") as f: text = f.read()
     try: doc = json.loads(text)
-    except ValueError: doc = [json.loads(line) for line in text.splitlines() if line.strip()]
-    _whole(doc)
-    return FORMATS[fmt](doc)
+    except ValueError: doc = [json.loads(line) for line in text.split("\n") if line.strip()]   # a customer's text may hold other line ends
+    joined = _whole(fmt, doc)
+    if joined and fmt == "braintrust": say("this answer holds a cursor. Whether more pages follow cannot be seen from it: fetch until nothing comes back")
+    elif joined: say(f"{joined} of the pages in this file name a next one. That none is missing in between, or belongs to another question, cannot be seen from them")
+    try: return FORMATS[fmt](doc)
+    except (AttributeError, TypeError, LookupError): raise ValueError(f"this has not the shape of a {fmt} export") from None
 
 
 # ---------------- answers that look like success and are none ----------------
@@ -203,7 +208,7 @@ def claims(calls, mapping, system):
     out, left = [], []
     same_id = Counter((t, i) for t, i, _ in {(c["trace"], c["id"], c["sha256"]) for c in calls})   # the same record twice is one
     for m in mapping if isinstance(mapping, list) else [mapping]:
-        if set(m) - {"tool", "actor", "claim"} or not isinstance(m.get("tool"), str) or not isinstance(m.get("claim"), dict) or not m["claim"] \
+        if not isinstance(m, dict) or set(m) - {"tool", "actor", "claim"} or not isinstance(m.get("tool"), str) or not isinstance(m.get("claim"), dict) or not m["claim"] \
                 or not all(isinstance(p, str) and p.startswith(("/input", "/output")) for p in m["claim"].values()):
             raise ValueError('a mapping has tool, claim (field -> "/input/..." or "/output/...") and perhaps actor')
         for c in calls:

@@ -45,8 +45,12 @@ def _shape(c):
 
 def validate(c):
     """Return a list of problems; empty means valid. Rejected at registration, never at runtime."""
+    if not isinstance(c, dict): return ["a contract is a JSON object"]
     errs = [f"missing field: {f}" for f in REQUIRED if f not in c and not (f == "postconditions" and c.get("any_of"))]
     if errs: return errs
+    for f in ("id", "version", "owner", "target_system", "subject_ref", "subject_present"):
+        if f in c and not isinstance(c[f], str) and not (f in ("version", "owner") and type(c[f]) is int): return [f"{f} must be text"]
+    if not isinstance(c["scope"], (list, tuple)) or not all(isinstance(p, str) for p in c["scope"]): return ["scope must list the fields that may be read"]
     errs = _shape(c)
     if errs: return errs
     if not c.get("postconditions") and not c.get("any_of"): errs.append("postconditions must not be empty (or name the valid end states in any_of)")
@@ -57,6 +61,7 @@ def validate(c):
     if c["required_level"] == "L4" and "stable_for_s" not in c: errs.append("required_level L4 needs stable_for_s: that an effect lasts is seen only by reading again later (verify recheck)")
     scope = set(c["scope"])
     for where, chk in checks(c):
+        if not all(isinstance(chk.get(k), (str, type(None))) for k in ("op", "path")): errs.append(f"{where}: op and path must be text"); continue
         if chk.get("op") not in OPS: errs.append(f"{where}: unknown op {chk.get('op')!r}")
         elif "value" not in chk and chk["op"] not in ("exists", "absent"): errs.append(f"{where}: value is missing")
         elif _value(chk["op"], chk.get("value")): errs.append(f"{where}: {_value(chk['op'], chk['value'])}")
@@ -82,10 +87,13 @@ def validate(c):
 
 class BadContract(ValueError): pass
 
-def load(path):
+def read(path):
     try:
-        with open(path, encoding="utf-8") as f: c = json.load(f)
+        with open(path, encoding="utf-8-sig") as f: return json.load(f)
     except (ValueError, RecursionError) as e: raise BadContract(f"{path}: not JSON ({e})")
-    errs = validate(c)
+
+
+def load(path):
+    c = read(path); errs = validate(c)
     if errs: raise BadContract(f"{path}: invalid contract:\n  " + "\n  ".join(errs))
     return c

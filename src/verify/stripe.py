@@ -64,6 +64,7 @@ def make_reader(http, key):
         sr, r = http(key, "GET", f"/refunds/{url_id(claim['refund_id'])}")
         sc, c = http(key, "GET", f"/charges/{url_id(claim['charge_id'])}")
         sl, rl = http(key, "GET", f"/refunds?charge={url_id(claim['charge_id'])}&limit=10")
+        if (sr == 200 and "id" not in r) or (sc == 200 and "id" not in c): raise Blocked("the answer holds no refund or no charge")
         raw = {"charge.status": c.get("status") if sc == 200 else None,
                "charge.amount_refunded": c.get("amount_refunded") if sc == 200 else None,
                **({"charge.refund_count": len(rl["data"])} if sl == 200 and isinstance(rl.get("data"), list) else {}),   # a list nobody could read is not "no other refund"
@@ -93,11 +94,11 @@ def fake_stripe():
         assert key.startswith(("sk_test_", "rk_test_"))
         if method == "POST" and key.startswith("rk_"): raise Blocked("stripe HTTP 403: read-only key")
         if path == "/payment_intents":
-            cid = "ch_" + uuid.uuid4().hex[:6]; db["ch"][cid] = {"status": "succeeded", "amount_refunded": 0}
+            cid = "ch_" + uuid.uuid4().hex[:6]; db["ch"][cid] = {"id": cid, "status": "succeeded", "amount_refunded": 0}
             return 200, {"id": "pi_" + cid[3:], "latest_charge": cid}
         if path == "/refunds" and method == "POST":
             rid = "re_" + uuid.uuid4().hex[:6]; amt = int(data["amount"])
-            db["re"][rid] = {"status": "succeeded", "amount": amt, "charge": data["charge"]}
+            db["re"][rid] = {"id": rid, "status": "succeeded", "amount": amt, "charge": data["charge"]}
             db["ch"][data["charge"]]["amount_refunded"] += amt
             return 200, {"id": rid}
         if path.startswith("/refunds?charge="):

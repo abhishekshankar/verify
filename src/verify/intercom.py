@@ -44,6 +44,7 @@ def ic_http(token):
 def make_reader(http):
     def reader(_unused, claim):
         st, d = http("GET", f"/conversations/{url_id(claim['conversation'])}?display_as=plaintext")
+        if st == 200 and "state" not in d: raise Blocked("the answer holds no conversation")
         parts = d.get("conversation_parts", {}).get("conversation_parts", []) if st == 200 else []
         replies = sum(1 for p in parts if p.get("part_type") == "comment"
                       and (p.get("author") or {}).get("type") in ("admin", "bot"))

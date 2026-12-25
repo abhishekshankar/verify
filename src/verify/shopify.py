@@ -68,7 +68,7 @@ def sh_http(shop, token):
 
 def make_reader(http):
     def reader(_unused, claim):
-        order = http(QUERY, {"id": gid("Order", claim["order"])}).get("order")
+        order = http(QUERY, {"id": gid("Order", claim["order"])})["order"]   # null when there is none; an answer without it says nothing
         refunds = (order or {}).get("refunds") or []
         r = next((x for x in refunds if x["id"] == gid("Refund", claim["refund_id"])), None)
         txns = r["transactions"]["nodes"] if r else []

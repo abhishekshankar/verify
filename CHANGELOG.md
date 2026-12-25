@@ -24,7 +24,10 @@
 - Zendesk: `ticket.last_public_reply` is not returned when the ticket has more than one page of comments, so a check on it blocks
 - Fields a reader returns outside the contract's scope are no longer written to the ledger
 - An absent record is `not_observed`, also when a precondition reads that record; it was `inapplicable`, which is final, and the record may just be late
-- `verify ledger` also compares the tables of verdicts, runs and contracts with the chained events, which now say level, independence and the contract's hash; `verify report` and `verify recheck` go by the events
+- `verify ledger` also compares the tables of verdicts, runs and contracts with the chained events, which now say level, independence, actor, the contract's hash and when it was first stored; `verify report` and `verify recheck` go by the events, and each look reads the ledger as it was at one moment
+- `verify push` checks the ledger first and sends nothing from one that was changed. `verify ledger export` refuses to write over the ledger itself, which destroyed it
+- A contract, a claims file or a ledger that cannot be used gives one line and exit code 2, not a traceback
+- Stripe, Zendesk, HubSpot, Intercom and Shopify: an answer with status 200 that does not hold the record is `blocked`, not an absent record
 - Stripe: a list of refunds that could not be read is no longer counted as "no other refund"; the check on it blocks
 - Stripe refund contract 1.1.0: the refund must be on the claimed charge
 - Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet

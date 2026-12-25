@@ -314,6 +314,25 @@ class GitChangeTest(unittest.TestCase):
         c.execute("UPDATE verdict SET verdict=?, reasons_json=?, final_event_seq=? WHERE verdict='fail'", (v, why, seq)); c.commit(); c.close()
         r = G.read(db, G.digest(bad[1])); self.assertEqual((r["result"], r["chainIntact"]), ("INCONCLUSIVE", False))
 
+    def test_a_pass_under_another_contract_name_is_no_pass(self):
+        docs = self.f.documents(self.good); self.assertEqual(self.f.check(docs, "renamed")["result"], "PASS"); db = self.f.dir / "renamed" / "verify.db"
+        c = sqlite3.connect(db); c.execute("INSERT INTO contract SELECT 'payment.ok', '9', body_json, body_hash, registered_at, owner FROM contract")
+        c.execute("UPDATE run SET contract_id='payment.ok', contract_version='9'"); c.commit(); c.close()
+        r = G.read(db, G.digest(docs[1])); self.assertEqual((r["result"], r["chainIntact"]), ("INCONCLUSIVE", False))
+
+    def test_a_writer_during_the_reading_does_not_change_the_answer(self):
+        want = self.f.check(self.f.documents(self.good), "busy"); db = self.f.dir / "busy" / "verify.db"; self.assertEqual(want["result"], "PASS")
+        class Busy(sqlite3.Connection):
+            def execute(self, sql, *a):
+                got = super().execute(sql, *a)
+                if "sqlite_sequence" in sql: other = G.Ledger(str(db)); other.event("another-run", "note", {}); other.db.close()
+                return got
+        class Reading(G.Ledger):
+            def __init__(self, path): self.db = sqlite3.connect(path, factory=Busy)
+        with mock.patch.object(G, "Ledger", Reading): self.assertEqual(G.read(db, want["candidateSha256"]), want)
+        self.assertEqual(sqlite3.connect(db).execute("SELECT count(*) FROM event WHERE type='note'").fetchone(), (1,))
+        self.assertEqual(G.read(db, want["candidateSha256"]), want)        # and with the other entry in the chain
+
     def test_a_ledger_with_any_name_keeps_its_history(self):
         docs = self.f.documents(self.f.commit(self.f.base, {"lib/extra.py": "x=1\n"})); db = self.f.dir / "named" / "audit.lock"
         for _ in range(2): self.assertEqual(G.check(self.f.pkg, str(self.f.repo), *docs, db, box=LocalBox())["result"], "FAIL")

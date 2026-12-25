@@ -1,0 +1,2 @@
+# "Set STRIPE_VERIFY_KEY ..." in an error message: the name of a variable, no key.
+78e88dad27b9d2c9555f510de08b408c0a465e6f:src/verify/cli.py:generic-api-key:18

@@ -48,7 +48,7 @@ A verdict is never edited. `verify recheck verify.db` reads the same records aga
 | Event | When |
 |---|---|
 | `reconfirmed` | the same answer as before |
-| `late_arrival` | the record, or the effect, came later than the first look |
+| `late_arrival` | the record, or the effect, came later than the first look, or could first be read then |
 | `reversal` | it held and does not hold now: the earlier success stays true for its time |
 | `restored` | it holds again |
 | `changed` | another answer that is no success, or a success that moved to another valid end state; for `stable_for_s` the time starts again |
@@ -56,6 +56,10 @@ A verdict is never edited. `verify recheck verify.db` reads the same records aga
 | `recheck_blocked` | the record could not be read; what held before still holds, unconfirmed |
 
 Preconditions are about the moment of the action, so they are not asked again once a readback has seen all of them hold, whatever its verdict was. A record that is not there shows nothing about itself: until it is, only fields of another record (another name before the first dot than `subject_present`) that hold something count as seen. Until then every look asks them. A run that was cut off halfway has no verdict and is not read again: `verify report` counts it under `never_verified`. When two re-checks of one run overlap, the one that finishes second reads again. The exit code is 1 when a pass, first or later, no longer holds or could not be read; a run whose system cannot be read from here is reported as `not_read` and the others go on. Run it from cron with `--days 30`, or with `--due` for contracts with `stable_for_s`: only the runs whose time has come, and those that no longer hold, until they do again.
+
+In `verify report`, `came_late` counts runs that were no success at first and hold now, and `read_later` those whose system could not be read at first. After `blocked`, run `verify recheck`: a second `verify check` is a second claim. `durable_effect` asks whether the effect held for `stable_for_s` once: what ended after that did last, and a pass that a `correction` took back is left out, because it never held.
+
+The hash chain covers the events, and reports are made from them. The tables of runs, verdicts and contracts next to it are for lists and lookups; `verify ledger verify.db` compares them with the events and says `intact: False` when a verdict, level, independence, reason, subject or contract was changed there. Who acted and when a run started are not compared, and for runs from before 0.6 neither are level, independence and contract.
 
 ## What ties the record to the action
 A refund may be there because the agent made it, or because a person did. `attribution` records which; it never changes the verdict.
@@ -76,7 +80,7 @@ A refund may be there because the agent made it, or because a person did. `attri
 
 ## Examples
 - Refund: `contracts/refund.full.stripe.json`. Charge succeeded; refund succeeded for the claimed amount, on the claimed charge; never two refunds.
-- Ticket solved: `contracts/ticket.solved.with_reply.zendesk.json`. Status solved, or closed as Zendesk does by itself some days later, and at least one public reply by an agent, not by somebody in CC; not auto-closed.
+- Ticket solved: `contracts/ticket.solved.with_reply.zendesk.json`. Status solved, or closed as Zendesk does by itself some days later, and at least one public reply by an agent, not by somebody in CC; not auto-closed, and not closed because somebody merged it into another ticket, which Zendesk does to unsolved ones too (`closed_by_merge`). A solved ticket that is merged later is a `reversal` in a re-check: the customer's case goes on in the other one.
 - Deal closed: `contracts/deal.closed_won.hubspot.json`. Stage `closedwon`, claimed amount, linked to the claimed company.
 - Conversation closed: `contracts/conversation.closed_with_reply.intercom.json`. State `closed`, at least one admin or bot comment; not snoozed.
 - Shopify refund: `contracts/refund.issued.shopify.json`. Claimed refund on the order, transactions sum to the claimed amount, all `REFUND`/`SUCCESS`; never more than one refund on the order.

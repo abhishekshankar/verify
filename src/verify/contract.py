@@ -1,13 +1,12 @@
 """Load and validate outcome contracts (JSON). Rules from the outcome contract schema v0.1."""
 import json, re
 from . import rest, sql
-from .core import OPS, TARGETS, checks
+from .core import OPS, TARGETS, TEN_YEARS, checks
 
 REQUIRED = ("id", "version", "owner", "target_system", "subject_ref", "postconditions",
             "required_level", "settle_window_s", "max_attempts", "scope")
 KNOWN = {*REQUIRED, "preconditions", "forbidden", "any_of", "attribution", "pii_fields", "stable_for_s", "subject_present", "source", "description", "notes"}
 CHECK_KEYS = {"path", "op", "value", "target", "description", "notes"}
-TEN_YEARS = 315360000
 LEVELS = ("L1", "L2", "L3", "L4")
 METHODS = ("causal", "contractual", "temporal")
 
@@ -81,8 +80,12 @@ def validate(c):
     return errs
 
 
+class BadContract(ValueError): pass
+
 def load(path):
-    with open(path) as f: c = json.load(f)
+    try:
+        with open(path, encoding="utf-8") as f: c = json.load(f)
+    except (ValueError, RecursionError) as e: raise BadContract(f"{path}: not JSON ({e})")
     errs = validate(c)
-    if errs: raise ValueError(f"{path}: invalid contract:\n  " + "\n  ".join(errs))
+    if errs: raise BadContract(f"{path}: invalid contract:\n  " + "\n  ".join(errs))
     return c

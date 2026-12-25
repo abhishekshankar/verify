@@ -76,7 +76,7 @@ A refund can be reversed next week. Re-checks read the record again and add to t
 ```bash
 verify recheck verify.db --days 30     # exit 1 when a pass no longer holds, or could not be read
 verify report verify.db                # claimed, verified, and what holds now; each target scored on its own
-verify report verify.db --rows runs.jsonl   # one flat row per run, for a warehouse
+verify report verify.db --rows runs-$(date +%F).jsonl   # one flat row per run, for a warehouse; never over a file that is there
 ```
 Test the contract itself: `verify lint`, `verify try` and `verify backtest` (`docs/CONTRACTS.md`). Check what an agent did before you had Verify, from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK or Temporal exports: `docs/TRACES.md`.
 

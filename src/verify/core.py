@@ -83,6 +83,7 @@ def resolve(v, claim):
     if isinstance(v, dict): return {k: resolve(x, claim) for k, x in v.items()}
     return v
 
+TEN_YEARS = 315360000
 TARGETS = ("extraction", "structure", "reproduction", "authorised_action", "task_completion")   # and durable_effect, which only re-checks can score
 
 def checks(contract):
@@ -97,10 +98,13 @@ def stored_contract(body):
     """A contract as a ledger holds it. Before 0.6 anything could stand under the names that mean something now, and nobody looked at it."""
     c = json.loads(body)
     a, states, stable = c.get("attribution"), c.get("any_of"), c.get("stable_for_s")
-    if not (isinstance(a, dict) and "method" in a and isinstance(a.get("checks"), list)): c.pop("attribution", None)
-    if not (isinstance(states, list) and all(isinstance(s, dict) and "name" in s and isinstance(s.get("checks"), list) for s in states)): c.pop("any_of", None)
-    if isinstance(stable, bool) or not isinstance(stable, (int, float)): c.pop("stable_for_s", None)
+    def fits(v): return isinstance(v, list) and all(isinstance(x, dict) and "path" in x and x.get("op") in OPS for x in v)
+    if not (isinstance(a, dict) and isinstance(a.get("method"), str) and fits(a.get("checks"))): c.pop("attribution", None)
+    if not (isinstance(states, list) and all(isinstance(s, dict) and isinstance(s.get("name"), str) and fits(s.get("checks")) for s in states)): c.pop("any_of", None)
+    if isinstance(stable, bool) or not isinstance(stable, (int, float)) or not 0 < stable <= TEN_YEARS: c.pop("stable_for_s", None)
     if not isinstance(c.get("pii_fields"), list): c.pop("pii_fields", None)
+    for _, x in checks(c):
+        if not isinstance(x.get("target", ""), str) or x.get("target") not in TARGETS: x.pop("target", None)
     return c
 
 def url_id(v):
@@ -270,6 +274,10 @@ class Ledger:
         return head
 
     def verify_chain(self):
+        """Nothing was changed: neither the chained events nor the tables that lists are made from."""
+        return self.chained() and not self.changed_rows()
+
+    def chained(self):
         prev = ""
         for *row, p, h in self.db.execute("SELECT run_id,type,at,clock_source,payload_json,evidence_hash,prev_hash,hash FROM event ORDER BY seq"):
             keys = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash"]
@@ -277,6 +285,20 @@ class Ledger:
                 return False
             prev = h
         return True
+
+    def changed_rows(self):
+        """The chain covers the events. Lists of verdicts come from tables next to it: the runs for which those say something
+        else than the events, as long as the chain is whole. Before 0.6 the events did not say level, independence and contract, so there those are not compared."""
+        final = {r: json.loads(p) for r, p in self.db.execute("SELECT run_id, payload_json FROM event WHERE type = 'verdict_final' ORDER BY seq")}
+        claim = {r: p for r, p in self.db.execute("SELECT run_id, payload_json FROM event WHERE type = 'action_claimed' ORDER BY seq DESC")}
+        odd, seen = [], set()
+        for run_id, verdict, level, independence, reasons, subject, body in self.db.execute("""SELECT v.run_id, v.verdict, v.level_reached, v.independence, v.reasons_json, r.subject_ref, c.body_json FROM verdict v
+                LEFT JOIN run r ON r.run_id = v.run_id LEFT JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version"""):
+            seen.add(run_id); f = final.get(run_id)
+            if f is None or body is None or run_id not in claim: odd.append(run_id); continue
+            row = {"verdict": verdict, "level": level, "independence": independence, "reasons": json.loads(reasons), "contract_sha256": hashlib.sha256(body.encode()).hexdigest()}
+            if any(row[k] != f[k] for k in row if k in f) or subject != json.loads(body)["subject_ref"].format(**json.loads(claim[run_id])): odd.append(run_id)
+        return odd + sorted(set(final) - seen)
 
 def _no_dup_pairs(pairs):
     d = {}
@@ -489,7 +511,8 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
     own = ledger._begin_writer()
     if not own: ledger.db.execute("SAVEPOINT verify_terminal")
     try:
-        seq = ledger._append(run_id, "verdict_final", {"verdict": r["verdict"], "reasons": r["reasons"], **said})
+        seq = ledger._append(run_id, "verdict_final", {"verdict": r["verdict"], "level": r["level"], "independence": independence, "reasons": r["reasons"],
+                                                       "contract_sha256": hashlib.sha256(json.dumps(contract, sort_keys=True).encode()).hexdigest(), **said})
         ledger.db.execute("INSERT INTO verdict VALUES (?,?,?,?,?,?)", (run_id, r["verdict"], r["level"], independence, json.dumps(r["reasons"]), seq))
         ledger._commit(own, None if own else "verify_terminal")
     except BaseException:

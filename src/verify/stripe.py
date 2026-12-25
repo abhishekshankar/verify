@@ -63,10 +63,10 @@ def make_reader(http, key):
     def reader(_unused, claim):
         sr, r = http(key, "GET", f"/refunds/{url_id(claim['refund_id'])}")
         sc, c = http(key, "GET", f"/charges/{url_id(claim['charge_id'])}")
-        _, rl = http(key, "GET", f"/refunds?charge={url_id(claim['charge_id'])}&limit=10")
+        sl, rl = http(key, "GET", f"/refunds?charge={url_id(claim['charge_id'])}&limit=10")
         raw = {"charge.status": c.get("status") if sc == 200 else None,
                "charge.amount_refunded": c.get("amount_refunded") if sc == 200 else None,
-               "charge.refund_count": len(rl.get("data", [])),
+               **({"charge.refund_count": len(rl["data"])} if sl == 200 and isinstance(rl.get("data"), list) else {}),   # a list nobody could read is not "no other refund"
                "refund.status": r.get("status") if sr == 200 else None,
                "refund.amount": r.get("amount") if sr == 200 else None,
                "refund.charge": r.get("charge") if sr == 200 else None}

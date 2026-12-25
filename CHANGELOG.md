@@ -8,8 +8,8 @@
 - `verify traces`: claims from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK and Temporal exports; answers that look like success and are none; claims nobody ever verified
 - `bench/effect_bench.py`: which kinds of false "done" the agent's word, its API calls, Verify once and Verify with a re-check notice, on made-up cases with known answers
 - **Zendesk: fixed a false `pass`.** A public comment by a customer's colleague in CC counted as an agent's reply. The reader now asks for the authors (`include=users`) and counts only agents and admins; when it cannot tell who wrote a public comment, the check blocks
-- Zendesk ticket contract 1.1.0: `closed` counts as solved, because Zendesk closes solved tickets by itself after some days. Runs checked with 1.0.0 keep that contract, so a re-check of them still reports a `reversal` then
-- A network error, an answer that is not JSON or one of another shape than the reader expects is `blocked` for every reader, instead of a traceback that stopped a batch. A claim whose `actor` is no text, or a line that is no claim, is a `bad_claim`; the batch goes on. `--raw` with a folder nobody can write to ends with exit code 2 before anything is read
+- Zendesk ticket contract 1.1.0: `closed` counts as solved, because Zendesk closes solved tickets by itself after some days. A ticket that was closed because somebody merged it into another one does not pass (`ticket.merged`). Runs checked with 1.0.0 keep that contract, so a re-check of them still reports a `reversal` then
+- A network error, an answer that is not JSON or one of another shape than the reader expects is `blocked` for every reader, instead of a traceback that stopped a batch. A claim whose `actor` is no text, or a line that is no claim or in another encoding, is a `bad_claim`; the batch goes on. A file that is not there, is no JSON or exists already ends with exit code 2 and one line instead of a traceback. `--raw` with a folder nobody can write to ends with exit code 2 before anything is read
 - Preconditions that one readback saw hold are not asked again, neither in the next attempt nor in a re-check. Where 0.5 said `inapplicable` because the action itself had changed them, the verdict is now about the action. When the record is absent and a precondition cannot be compared, the verdict is `not_observed`; it was `blocked`
 - An empty text in `subject_present` means that the record is absent, as the docs said
 - Zendesk: comments that cannot be read, or are more than one page, are no longer counted as if they were all; checks on them block
@@ -24,6 +24,8 @@
 - Zendesk: `ticket.last_public_reply` is not returned when the ticket has more than one page of comments, so a check on it blocks
 - Fields a reader returns outside the contract's scope are no longer written to the ledger
 - An absent record is `not_observed`, also when a precondition reads that record; it was `inapplicable`, which is final, and the record may just be late
+- `verify ledger` also compares the tables of verdicts, runs and contracts with the chained events, which now say level, independence and the contract's hash; `verify report` and `verify recheck` go by the events
+- Stripe: a list of refunds that could not be read is no longer counted as "no other refund"; the check on it blocks
 - Stripe refund contract 1.1.0: the refund must be on the claimed charge
 - Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet
 - `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails

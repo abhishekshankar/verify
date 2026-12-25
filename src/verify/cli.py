@@ -56,7 +56,10 @@ def reader_for(c):
 
 def check(contract_path, claim_path, ledger_path="verify.db", raw_dir=None):
     c = contract.load(contract_path)
-    with open(claim_path) as f: claim = json.load(f)
+    try:
+        with open(claim_path, encoding="utf-8") as f: claim = json.load(f)
+        if not isinstance(claim, dict): raise ValueError("a claim is a JSON object")
+    except (ValueError, RecursionError) as e: print(f"error: {claim_path}: {e}", file=sys.stderr); return 2
     try: r = run(Ledger(ledger_path), None, claim, c, reader_for(c), actor_of(claim), raw_dir=raw_dir)
     except BadClaim as e: print(f"error: {e}", file=sys.stderr); return 2
     nxt = trial.advice(c, r["verdict"])
@@ -77,7 +80,7 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
     c = contract.load(contract_path)
     led, reader = Ledger(ledger_path), reader or reader_for(c)
     counts = {}
-    with open(claims_path) as f:
+    with open(claims_path, encoding="utf-8-sig", errors="surrogateescape") as f:   # one line in another encoding is one bad claim
         for n, line in enumerate(f, 1):
             if not line.strip(): continue
             try:
@@ -156,8 +159,9 @@ def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
         odd = [{"id": c["id"], "tool": c["tool"], "found": [{"what": w, "why": y} for w, y in s]} for c in calls if (s := traces.suspicious(c))]
         print(json.dumps({"calls": len(calls), "tools": tools, "suspicious": odd}, indent=1))
         return 1 if odd or not calls else 0
-    with open(map_path) as f: mapping = json.load(f)
-    try: found, left = traces.claims(calls, mapping, fmt)
+    try:
+        with open(map_path, encoding="utf-8") as f: mapping = json.load(f)
+        found, left = traces.claims(calls, mapping, fmt)
     except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
     unknown = sorted({m["tool"] for m in (mapping if isinstance(mapping, list) else [mapping])} - {c["tool"] for c in calls})
     if unknown: print(f"# no call of {', '.join(unknown)} in this export: is the name right?", file=sys.stderr)
@@ -268,7 +272,14 @@ def later(a):
 
 
 def main(argv=None):
-    a = sys.argv[1:] if argv is None else argv
+    try: return command(sys.argv[1:] if argv is None else argv)
+    except contract.BadContract as e: print(f"error: {e}", file=sys.stderr); return 2
+    except OSError as e:
+        if not e.filename: raise
+        print(f"error: {e.filename}: {e.strerror}", file=sys.stderr); return 2
+
+
+def command(a):
     if a[:1] in (["--version"], ["-V"]): print(f"verify {__version__}"); return 0
     if a[:1] == ["init"] and len(a) in (2, 3) and (a[1] in CLAIMS or a[1] in TEMPLATES): return init(*a[1:])
     for at, old in ((2, a[:2] == ["ledger", "export"] and len(a) in (3, 4)), (1, a[:1] == ["ledger"] and len(a) == 2), (1, a[:1] == ["push"] and len(a) == 4)):
@@ -311,8 +322,10 @@ def main(argv=None):
         led = Ledger(a[1])
         for row in led.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json FROM verdict"):
             print(*row, sep="  ")
-        ok = led.verify_chain()
+        ok = led.chained(); odd = led.changed_rows() if ok else []
+        ok = ok and not odd
         print("hash chain intact:", ok)
+        if odd: print(f"the events are as they were written, but the list above says something else about {', '.join(odd[:20])}{', ...' if len(odd) > 20 else ''}", file=sys.stderr)
         return 0 if ok else 1
     if a[:2] == ["demo", "local"]: local.demo(); return 0
     if a[:2] == ["demo", "stripe"]: stripe.main(); return 0

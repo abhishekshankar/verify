@@ -17,6 +17,12 @@ from .core import claim_fields, stored_contract
 from .rest import ABSENT, point
 
 
+def _whole(doc):
+    """An answer of an API can be one page of many. Pages put together in a list are whole when one of them is the last."""
+    pages = [(d.get("next_cursor") or d.get("nextPageToken") or (d["cursors"].get("next") if isinstance(d.get("cursors"), dict) else None))
+             for d in (doc if isinstance(doc, list) else [doc]) if isinstance(d, dict) and {"next_cursor", "nextPageToken", "cursors"} & set(d)]
+    if pages and all(pages): raise ValueError("there are more pages than this one, so claims on them would be missed. Fetch them all, and put the answers in one JSON list")
+
 def _list(doc, *keys):
     """The records of an export: a list, one under a known key, or a list of exports."""
     if isinstance(doc, dict): doc = next((doc[k] for k in keys if isinstance(doc.get(k), list)), None) or [doc]
@@ -151,6 +157,7 @@ def load(fmt, path):
     with open(path, encoding="utf-8") as f: text = f.read()
     try: doc = json.loads(text)
     except ValueError: doc = [json.loads(line) for line in text.splitlines() if line.strip()]
+    _whole(doc)
     return FORMATS[fmt](doc)
 
 

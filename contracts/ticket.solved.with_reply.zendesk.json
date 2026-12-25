@@ -26,6 +26,11 @@
       "path": "ticket.auto_closed_tag",
       "op": "eq",
       "value": true
+    },
+    {
+      "path": "ticket.merged",
+      "op": "eq",
+      "value": true
     }
   ],
   "required_level": "L2",
@@ -35,6 +40,7 @@
     "ticket.exists",
     "ticket.status",
     "ticket.public_agent_replies",
-    "ticket.auto_closed_tag"
+    "ticket.auto_closed_tag",
+    "ticket.merged"
   ]
 }

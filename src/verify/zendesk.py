@@ -19,9 +19,10 @@ CONTRACT = {
     "preconditions":  [],
     "postconditions": [{"path": "ticket.status", "op": "in", "value": ["solved", "closed"]},
                        {"path": "ticket.public_agent_replies", "op": "gt", "value": 0}],
-    "forbidden":      [{"path": "ticket.auto_closed_tag", "op": "eq", "value": True}],
+    "forbidden":      [{"path": "ticket.auto_closed_tag", "op": "eq", "value": True},
+                       {"path": "ticket.merged", "op": "eq", "value": True}],
     "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3,
-    "scope": ["ticket.exists", "ticket.status", "ticket.public_agent_replies", "ticket.auto_closed_tag"],
+    "scope": ["ticket.exists", "ticket.status", "ticket.public_agent_replies", "ticket.auto_closed_tag", "ticket.merged"],
 }
 
 def zd_http(sub, auth_header):
@@ -66,7 +67,9 @@ def make_reader(http):
         public = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != t.get("requester_id")] if sc == 200 else []
         told = [x for x in public if role.get(x.get("author_id")) in ("agent", "admin")]   # a colleague of the customer, in CC, writes public comments too
         unread = (sc != 200 and st == 200) or (sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))) or any(role.get(x.get("author_id")) is None for x in public)
-        raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"), "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
+        raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"),
+               # Zendesk closes a ticket that is merged into another one, solved or not, and only this tag tells
+               **({"ticket.auto_closed_tag": "auto_closed_no_reply" in t["tags"], "ticket.merged": "closed_by_merge" in t["tags"]} if isinstance(t.get("tags"), list) else {}),
                **({} if unread else {"ticket.public_agent_replies": len(told),   # comments nobody could read, not all of them, or of nobody knows whom: that is not "none"
                                      "ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told
         return raw, answer

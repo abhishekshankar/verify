@@ -134,5 +134,5 @@ def advice(contract, verdict):
                          "Run `verify recheck` later; if records usually take longer to show up, raise settle_window_s or max_attempts"],
         "inapplicable": ["The action should not have run on this record. Look at what the actor saw before it acted", f"Check that nothing was changed on {subject} all the same"],
         "blocked": [f"Nothing is known about the action. See whether the reading credential for {system} still works, and what it may read",
-                    "Do not count it as done, nor as failed. Run `verify check` with the same claim again when the system can be read"],
+                    "Do not count it as done, nor as failed. Run `verify recheck` when the system can be read: a second `verify check` would count the claim twice"],
     }.get(verdict)

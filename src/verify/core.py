@@ -293,7 +293,7 @@ class Ledger:
         prev = ""
         for *row, p, h in self.db.execute("SELECT run_id,type,at,clock_source,payload_json,evidence_hash,prev_hash,hash FROM event ORDER BY seq"):
             keys = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash"]
-            if p != prev or h != hashlib.sha256((prev + json.dumps(dict(zip(keys, row)), sort_keys=True)).encode()).hexdigest():
+            if p != prev or any(isinstance(v, bytes) for v in row) or h != hashlib.sha256((prev + json.dumps(dict(zip(keys, row)), sort_keys=True)).encode()).hexdigest():
                 return False
             prev = h
         return True
@@ -309,21 +309,23 @@ class Ledger:
             listed = {r: v for r, *v in self.db.execute("SELECT run_id, verdict, level_reached, independence, reasons_json, final_event_seq FROM verdict")}
             runs = {r: v for r, *v in self.db.execute("""SELECT r.run_id, r.subject_ref, r.actor, c.body_json, c.body_hash, c.registered_at, c.owner, r.contract_id, r.contract_version FROM run r
                     LEFT JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version""")}
-        def text(v): return v if isinstance(v, str) else self.db.execute("SELECT CAST(? AS TEXT)", (v,)).fetchone()[0]   # as a TEXT column holds it
+        def held(v, column):
+            """Is this what a TEXT column makes of v? How it writes a long number differs between versions of SQLite."""
+            if isinstance(v, float): return f"{float(column):.15g}" == f"{v:.15g}"
+            return column == (str(int(v)) if isinstance(v, int) else v)
         def same(run_id):
             subject, actor, body, body_hash, registered, *named = runs[run_id]
             contract, sha = json.loads(body), hashlib.sha256(body.encode()).hexdigest()
-            if [body_hash, *named] != [sha, *(text(contract[k]) for k in ("owner", "id", "version"))]: return False
+            if body_hash != sha or not all(held(contract[k], v) for k, v in zip(("owner", "id", "version"), named)): return False
             claim = json.loads(claims[run_id])
             if len(run_id) > 8 and subject != _subject(contract, claim): return False   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
             if run_id not in final and run_id not in listed: return True      # cut off halfway: claimed, and never looked at
             verdict, level, independence, reasons, seq = listed[run_id]
-            row = {"verdict": verdict, "level": level, "independence": independence, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
-            said = {k: text(v) if k in ("actor", "independence") else v for k, v in final[run_id].items()}
-            return said.get("actor", actor) == actor and all(row[k] == said[k] for k in row if k in said)
+            said, row = final[run_id], {"verdict": verdict, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
+            return all(row[k] == said[k] for k in row if k in said) and all(held(said[k], v) for k, v in (("level", level), ("independence", independence), ("actor", actor)) if k in said)
         def odd(run_id):
             try: return not same(run_id)
-            except (KeyError, IndexError, AttributeError, TypeError, ValueError): return True   # not there, or not what was written
+            except (LookupError, AttributeError, TypeError, ValueError, RecursionError): return True   # not there, or not what was written
         return [r for r in dict.fromkeys([*runs, *claims, *final, *listed]) if odd(r)]
 
 def _no_dup_pairs(pairs):
@@ -407,7 +409,7 @@ def claimed(v):
 
 def _subject(contract, claim):
     try: return contract["subject_ref"].format(**claim)
-    except (ValueError, LookupError, TypeError, AttributeError) as e: raise BadClaim(f"subject_ref does not fit this claim ({type(e).__name__})")
+    except (ValueError, LookupError, TypeError, AttributeError, OverflowError) as e: raise BadClaim(f"subject_ref does not fit this claim ({type(e).__name__})")
 
 def claim_fields(contract):
     """Claim keys the contract needs: {placeholders} in subject_ref and in check values."""

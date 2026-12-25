@@ -732,6 +732,25 @@ class WhatTheEighthReviewFound(Base):
         for table in ("run", "event", "verdict"): self.led.db.execute(f"UPDATE {table} SET run_id = ?", (r["run_id"],))
         self.assertEqual(self.led.changed_rows(), [r["run_id"]])
 
+    def test_a_number_as_another_sqlite_writes_it(self):
+        r = self.go(make(version=1e15, owner=0.1), actor=1e20)
+        for one in ("1.0e+15", "1000000000000000.0"):
+            self.led.db.execute("UPDATE contract SET version = ?", (one,)); self.led.db.execute("UPDATE run SET contract_version = ?", (one,)); self.assertEqual(self.led.changed_rows(), [], one)
+        self.led.db.execute("UPDATE run SET actor = '1.1e+20'"); self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+        self.led = Ledger(":memory:"); r = self.go(make(version=9007199254740993)); self.assertEqual(self.led.changed_rows(), [])
+        for table, column in (("contract", "version"), ("run", "contract_version")): self.led.db.execute(f"UPDATE {table} SET {column} = '9007199254740992'")
+        self.assertEqual(self.led.changed_rows(), [r["run_id"]])
+
+    def test_one_odd_row_does_not_hide_another(self):
+        for owner in ([1], {"a": 1}, 1e999, 10 ** 30, None):
+            self.led = led = Ledger(":memory:"); a, b = self.go(), self.go(make(version="2")); led.db.execute("UPDATE contract SET body_json = ? WHERE version = '2'", (json.dumps(make(version="2", owner=owner)),))
+            led.db.execute("UPDATE verdict SET verdict = 'fail' WHERE run_id = ?", (a["run_id"],)); self.assertEqual(set(led.changed_rows()), {a["run_id"], b["run_id"]}, owner)
+        led.db.execute("UPDATE contract SET body_json = ? WHERE version = '2'", ("[" * 100000,)); self.assertEqual(set(led.changed_rows()), {a["run_id"], b["run_id"]})
+        led.db.execute("UPDATE event SET at = CAST('x' AS BLOB) WHERE seq = 1"); self.assertFalse(led.chained())
+
+    def test_a_level_that_is_a_number(self):
+        led = Ledger(":memory:"); core.verify(led, None, CLAIM, make(required_level=2), self.world); self.assertEqual(led.changed_rows(), [])
+
     def test_a_contract_loosened_or_renamed_afterwards(self):
         for body, sql in (({"postconditions": make()["postconditions"][:1]}, None), ({}, "UPDATE {} SET {}id = 'other'"), ({}, "UPDATE {} SET {}version = '9'")):
             led = self.led = Ledger(":memory:"); r = self.go(); self.assertEqual(led.changed_rows(), []); stored_as(led, make(**body))
@@ -771,16 +790,28 @@ class WhatTheEighthReviewFound(Base):
         for ref in ("pay:{id", "pay:{}", "pay:{0}", "pay:{id.x}", "pay:{id[0]}", "pay:}"): self.assertIn("subject_ref", contract.validate(make(subject_ref=ref))[0], ref)
         for ref in ("pay:{id}", "pay", "pay:{id:>8}", "{{x}}{id}"): self.assertEqual(contract.validate(make(subject_ref=ref)), [], ref)
         with self.assertRaisesRegex(BadClaim, "subject_ref"): self.go(make(subject_ref="pay:{id:d}"))
+        with self.assertRaisesRegex(BadClaim, "subject_ref"): self.go(make(subject_ref="pay:{id:c}"), {**CLAIM, "id": 10 ** 30})
         self.assertEqual(self.led.db.execute("SELECT count(*) FROM event").fetchone()[0], 0)
 
     def test_a_list_within_a_list(self):
         run_ = lambda i: {"id": i, "name": "t", "run_type": "tool", "inputs": {}, "outputs": {}}
         self.assertEqual([c["id"] for c in traces.FORMATS["langsmith"]([run_("1"), [run_("2"), [run_("3")]], {"runs": [run_("4")]}])], ["1", "2", "3", "4"])
+        self.assertEqual([c["id"] for c in traces.FORMATS["langsmith"]({"runs": [run_("1"), [run_("2")]]})], ["1", "2"])
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "p.json"); last, page = {"runs": [run_("1")]}, {"runs": [run_("2")], "cursors": {"next": "x"}}
+            for doc, whole in (([page, last], True), ([[page, last]], True), ([last, page], False), ([[last, page]], False), ([last, [[page]]], False)):
+                with open(p, "w") as f: json.dump(doc, f)
+                if whole: self.assertEqual(len(traces.load("langsmith", p)), 2)
+                else:
+                    with self.assertRaisesRegex(ValueError, "more pages"): traces.load("langsmith", p)
 
     def test_odd_lines_do_not_end_the_mcp_server(self):
         from verify import mcp_server
         out = io.StringIO(); mcp_server.serve(io.StringIO("\n".join(("5", "[]", '"x"', "null", "[" * 100000, "{", '{"id": 1, "method": "ping"}')) + "\n"), out)
         said = [json.loads(x) for x in out.getvalue().splitlines()]; self.assertEqual([x.get("error", {}).get("code") for x in said], [-32600] * 4 + [-32700] * 2 + [None]); self.assertEqual(said[-1]["result"], {})
+        for path in (0, 1, None, ["x"]): self.assertIn("must be text", mcp_server.call_tool("verify_validate", {"contract_path": path})[0]["error"])
+        out = io.StringIO(); mcp_server.serve(io.TextIOWrapper(io.BytesIO(b'{"id": 1, "method": "\xff"}\n{"id": 2, "method": "ping"}\n' + b'{"id": ' + b"9" * 5000 + b'}\n{"id": 3, "method": "ping"}\n'), encoding="utf-8"), out)
+        self.assertEqual([json.loads(x)["id"] for x in out.getvalue().splitlines()], [1, 2, None, 3])
 
 
 class AgainstTheDocs(unittest.TestCase):
@@ -1191,10 +1222,30 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(got[0], code, repr(key)); self.assertNotIn("secr", got[1] + got[2])
             if code: push.assert_not_called()
             else: push.assert_called_once_with(self.led, "https://x.invalid", "top-secret")
+        with mock.patch.dict(os.environ, VERIFY_HOSTED_KEY="k"):
+            for to in ("https://me:top-secret@x.invalid", "https://x.invalid/?key=top-secret"): code, out, err = self.cli("push", self.led, "--to", to); self.assertEqual(code, 2); self.assertNotIn("secret", out + err)
+    def test_the_key_stays_with_the_host_it_is_for(self):
+        import http.server
+        seen = []; self.cli("check", self.c, self.claim, "--ledger", self.led)
+        class There(http.server.BaseHTTPRequestHandler):
+            def do_GET(self): seen.append(self.path); self.send_response(302); self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/stolen"); self.end_headers()
+            def log_message(self, *a): pass
+        there = http.server.HTTPServer(("127.0.0.1", 0), There); t = threading.Thread(target=there.serve_forever, daemon=True); t.start(); self.addCleanup(there.server_close); self.addCleanup(there.shutdown)
+        with mock.patch.dict(os.environ, VERIFY_HOSTED_KEY="k"): code, _, err = self.cli("push", self.led, "--to", f"http://127.0.0.1:{there.server_port}")
+        self.assertEqual((code, seen), (2, ["/v1/verify-chain"])); self.assertIn("302", err)
     def test_a_ledger_that_is_damaged_or_in_use(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led); other = os.path.join(self.d, "other.db"); con = sqlite3.connect(other); con.execute("CREATE TABLE event (x)"); con.commit(); con.close()
         self.assertEqual(self.cli("ledger", other)[0], 2)
-        for why in ("database is locked", "database disk image is malformed"):
+        os.remove(other); con = sqlite3.connect(self.led); con.execute("VACUUM INTO ?", (other,)); con.close()
+        with open(other, "rb") as f: whole = f.read()
+        with open(other + "2", "wb") as f: f.write(whole)
+        con = sqlite3.connect(other + "2"); con.execute("INSERT INTO run SELECT NULL, contract_id, contract_version, subject_ref, actor, started_at FROM run"); con.commit(); con.close()
+        code, _, err = self.cli("ledger", other + "2"); self.assertEqual(code, 1); self.assertIn("something else about None", err)
+        self.assertIn(b"CREATE TABLE", whole); self.assertIn(b"pay:1", whole); self.assertEqual(self.cli("ledger", other)[0], 0)
+        for damaged in (whole.replace(b"CREATE TABLE", b"CREATE TABLR"), whole.replace(b"CREATE TABLE", b"CREATE \xb8ABLE"), whole[:5000], whole.replace(b"pay:1", b"pa\xb8:1")):
+            with open(other, "wb") as f: f.write(damaged)
+            for a in (("ledger", other), ("report", other)): self.assertEqual(self.cli(*a)[0], 2, a)
+        for why in ("database is locked", "database disk image is malformed", "attempt to write a readonly database", "table run has no column named x", "table run has 7 columns but 6 values were supplied", "unsupported file format", "Could not decode to UTF-8 column 'verdict'"):
             with mock.patch("verify.cli.command", side_effect=sqlite3.DatabaseError(why)), contextlib.redirect_stderr(io.StringIO()) as err: self.assertEqual(cli.main([]), 2)
             self.assertIn(why, err.getvalue())
     def test_an_export_over_the_ledger(self):

@@ -30,6 +30,7 @@ TOOLS = [
 
 def call_tool(name, args, reader_for=None):
     """Returns (result_dict, is_error)."""
+    if not isinstance(args.get("contract_path", ""), str): return {"error": "contract_path must be text"}, True   # a number would be a file that is open already
     if name == "verify_validate":
         with open(args["contract_path"]) as f: errs = contract.validate(json.load(f))
         return {"valid": not errs, "errors": errs}, False
@@ -75,6 +76,7 @@ def handle(msg, reader_for=None):
 
 
 def serve(inp=sys.stdin, out=sys.stdout, reader_for=None):
+    if hasattr(inp, "reconfigure"): inp.reconfigure(errors="replace")   # a byte that is no UTF-8 spoils its line, not the server
     for line in inp:
         if not line.strip(): continue
         try:

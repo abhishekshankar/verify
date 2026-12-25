@@ -17,6 +17,8 @@ from .core import claim_fields, stored_contract
 from .rest import ABSENT, point
 
 
+def _unnest(doc): return [y for x in doc for y in (_unnest(x) if isinstance(x, list) else [x])] if isinstance(doc, list) else doc
+
 def _whole(fmt, doc):
     """An answer of an API can be one page of many. In a list of pages the last one must not name a next. Returns how many do."""
     more = [bool(d.get("next_cursor") or d.get("nextPageToken") or d.get("has_more") is True or _dict(d.get("cursors")).get("next")) for d in (doc if isinstance(doc, list) else [doc]) if isinstance(d, dict)]
@@ -27,8 +29,8 @@ def _whole(fmt, doc):
 
 def _list(doc, *keys):
     """The records of an export: a list, one under a known key, or a list of exports."""
-    if isinstance(doc, dict): doc = next((doc[k] for k in keys if isinstance(doc.get(k), list)), None) or [doc]
-    elif isinstance(doc, list): doc = [x for d in doc for x in (_list(d, *keys) if isinstance(d, list) or isinstance(d, dict) and any(isinstance(d.get(k), list) for k in keys) else [d])]
+    if isinstance(doc, dict): doc = _unnest(next((doc[k] for k in keys if isinstance(doc.get(k), list)), None)) or [doc]
+    elif isinstance(doc, list): doc = [x for d in _unnest(doc) for x in (_list(d, *keys) if isinstance(d, dict) and any(isinstance(d.get(k), list) for k in keys) else [d])]
     return [d for d in doc if isinstance(d, dict)] if isinstance(doc, list) else []
 
 def _dict(v): return v if isinstance(v, dict) else {}
@@ -159,7 +161,7 @@ def load(fmt, path, say=lambda text: None):
     with open(path, encoding="utf-8-sig") as f: text = f.read()
     try: doc = json.loads(text)
     except ValueError: doc = [json.loads(line) for line in text.split("\n") if line.strip()]   # a customer's text may hold other line ends
-    joined = _whole(fmt, doc)
+    joined = _whole(fmt, _unnest(doc))
     if joined and fmt == "braintrust": say("this answer holds a cursor. Whether more pages follow cannot be seen from it: fetch until nothing comes back")
     elif joined: say(f"{joined} of the pages in this file name a next one. That none is missing in between, or belongs to another question, cannot be seen from them")
     try: return FORMATS[fmt](doc)

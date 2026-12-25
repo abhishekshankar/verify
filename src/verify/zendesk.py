@@ -118,7 +118,7 @@ def check():
 
 
 def main():
-    sub, agent_auth, agent_oauth, vt = (os.environ.get(k) for k in
+    sub, agent_auth, agent_oauth, vt = ((os.environ.get(k) or "").strip() for k in
         ("ZENDESK_SUBDOMAIN", "ZENDESK_AGENT_AUTH", "ZENDESK_AGENT_OAUTH", "ZENDESK_VERIFY_TOKEN"))
     if not (sub and (agent_auth or agent_oauth)): sys.exit("Set ZENDESK_SUBDOMAIN and ZENDESK_AGENT_OAUTH (or _AUTH). See docstring.")
     a = zd_http(sub, f"Bearer {agent_oauth}" if agent_oauth else "Basic " + base64.b64encode(agent_auth.encode()).decode())

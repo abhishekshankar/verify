@@ -37,7 +37,7 @@ def stripe_get(state):
 
 def ticket(status="solved", public=True, reply="Your refund of $50 is on its way.", tags=()):
     comments = [{"public": True, "author_id": 1, "body": "Where is my refund?"}] + ([{"public": public, "author_id": 9, "body": reply}] if reply else [])
-    return {"ticket": {"status": status, "requester_id": 1, "tags": list(tags)}, "comments": comments}
+    return {"ticket": {"id": 1, "status": status, "requester_id": 1, "tags": list(tags)}, "comments": comments}
 
 
 def zendesk_get(state):
@@ -48,7 +48,7 @@ def zendesk_get(state):
 
 
 def deal(stage="closedwon", amount="5000", companies=("77",)):
-    return {"properties": {"dealstage": stage, "amount": amount}, "associations": {"companies": {"results": [{"id": c} for c in companies]}}}
+    return {"id": "1", "properties": {"dealstage": stage, "amount": amount}, "associations": {"companies": {"results": [{"id": c} for c in companies]}}}
 
 
 def hubspot_get(state):

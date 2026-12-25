@@ -4,13 +4,15 @@
 """
 import json, urllib.request
 from .core import Ledger
+from .rest import _NoRedirect
 
 def _call(base, key, method, path, body=None):
     req = urllib.request.Request(base.rstrip("/") + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
+    with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as r: return json.loads(r.read())
 
 def push(ledger_path, base, key, batch=500):
+    if set(base) & set("@?#"): raise ValueError("--to takes the address alone, without a user name or a key in it")
     led = Ledger(ledger_path); db = led.db
     cols = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash", "prev_hash", "hash"]
     rcols = ["run_id", "contract_id", "contract_version", "subject_ref", "actor", "started_at"]

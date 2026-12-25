@@ -280,8 +280,9 @@ def main(argv=None):
     except OSError as e:
         if not e.filename: raise
         why = f"{e.filename}: {e.strerror}"
+    except UnicodeDecodeError: why = "a file holds something else than UTF-8 text"
     except sqlite3.DatabaseError as e:
-        if not re.search("not a database|unable to open|readonly database|is locked|is malformed|no such column|has no column|columns but", str(e)): raise   # those: damaged, in use, or a database of something else
+        if not re.search("not a database|unsupported file format|unable to open|readonly database|is locked|malformed|decode to UTF-8|no such column|has no column|columns but", str(e)): raise   # those: damaged, in use, or a database of something else
         why = f"the ledger: {e}"
     print(f"error: {why}", file=sys.stderr); return 2
 
@@ -339,7 +340,7 @@ def command(a):
             ok = led.chained(); odd = led.changed_rows() if ok else []
         ok = ok and not odd
         print("hash chain intact:", ok)
-        if odd: print(f"the events are as they were written, but the list above says something else about {', '.join(odd[:20])}{', ...' if len(odd) > 20 else ''}", file=sys.stderr)
+        if odd: print(f"the events are as they were written, but the list above says something else about {', '.join(map(str, odd[:20]))}{', ...' if len(odd) > 20 else ''}", file=sys.stderr)
         return 0 if ok else 1
     if a[:2] == ["demo", "local"]: local.demo(); return 0
     if a[:2] == ["demo", "stripe"]: stripe.main(); return 0

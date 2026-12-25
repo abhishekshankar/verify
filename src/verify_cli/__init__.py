@@ -2,7 +2,7 @@
 
 This is not in the verify package on purpose. package_sha256 covers every file there, and an authorization names that hash: a way
 to send a verdict on must not change which verifier was authorized. From a source folder: python -m verify_cli engineering publish ..."""
-import contextlib, http.client, itertools, json, os, re, sqlite3, sys, urllib.parse, urllib.request
+import contextlib, http.client, itertools, json, os, re, sqlite3, sys, urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
 from verify import cli, rest      # gitchange and fcntl are imported where they are used: they need Unix, the other commands do not
@@ -10,7 +10,7 @@ from verify.push import _call, push
 
 OLDER = "The server may still show an older verdict on this candidate."
 MAX_BODY = 5 * 1024 * 1024      # what hosted/server.py takes in one request
-CHECKED = ("X-Verify-Publish", "engineering")      # without it hosted/server.py takes no check of a candidate: `verify push` did not look at the evidence
+CHECKED = ("X-Verify-Publish", "engineering")      # without it hosted/server.py takes no finished check of a candidate: `verify push` did not look at the evidence
 
 
 def batch(uri_path, most=500):
@@ -55,7 +55,7 @@ def broken(ledger):
 
 @contextlib.contextmanager
 def held(ledger):
-    """No check writes to this ledger meanwhile (gitchange.check takes the same lock): what was looked at is what is sent."""
+    """No check of a candidate writes to this ledger meanwhile (gitchange.check takes the same lock): what was looked at is what is sent."""
     import fcntl
     with open(f"{Path(ledger).resolve()}.lock", "a") as lock:
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -84,8 +84,12 @@ def publish(ledger, candidate, base, key):
 def main(argv=None):
     """usage: verify engineering publish <ledger.db> <candidate sha256> --to <url>      (key: env VERIFY_HOSTED_KEY)"""
     a = sys.argv[1:] if argv is None else argv
-    if a[:2] != ["engineering", "publish"]: return cli.main(a)
     say = lambda text, code: print(text, file=sys.stderr) or code
+    if a[:2] != ["engineering", "publish"]:
+        try: return cli.main(a)
+        except urllib.error.HTTPError as e:
+            if a[:1] != ["push"]: raise
+            with e: return say(f"error: the server answered {e.code}: {e.read(2000).decode(errors='replace')}", 1)
     if len(a) != 6 or a[4] != "--to" or not re.fullmatch(r"[0-9a-f]{64}", a[3]): return say(main.__doc__, 2)
     key = os.environ.get("VERIFY_HOSTED_KEY", "")
     if not re.fullmatch(r"[!-~]+", key): return say("error: set VERIFY_HOSTED_KEY to the tenant's key, without spaces or line ends", 2)
@@ -97,6 +101,7 @@ def main(argv=None):
     urllib.request.install_opener(opener)
     try: v, sent = publish(a[2], a[3], a[5], key)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error, http.client.HTTPException) as e: return say(f"error: not published: {e}\n{OLDER}", 1)
+    finally: urllib.request.install_opener(None)      # nothing else in this process sends the mark
     if v is None: return say("no verdict: this candidate was not checked, or its newest check broke off\n" + OLDER, 3)
     print(json.dumps(v, indent=1))
     return say(f"published: {sent} events sent, and the server gives the same verdict", 0)

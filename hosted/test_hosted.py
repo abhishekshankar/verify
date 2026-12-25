@@ -439,8 +439,26 @@ class Engineering(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as no: push(ledger, self.base, "key-acme")
         with no.exception as e: self.assertEqual(e.code, 400); self.assertIn("verify engineering publish", json.loads(e.read())["error"])
         self.assertEqual((self.call("GET", "/v1/verify-chain")[1]["events"], self.verdict(sha)[0]), (0, 404))
-        for odd in ("[]", "7", "{", None): self.assertEqual(self.post([{**ev("r", "action_claimed", {}, ""), "payload_json": odd}])[0] in (201, 400), True)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, {"VERIFY_HOSTED_KEY": "key-acme"}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = verify_cli.main(["push", ledger, "--to", self.base])
+        self.assertEqual((code, out.getvalue()), (1, "")); self.assertIn("verify engineering publish", err.getvalue())
+        for odd in ("[]", "7", "{", None): self.assertIn(self.post([{**ev("r", t, {}, ""), "payload_json": odd} for t in ("action_claimed", "verdict_final")])[0], (201, 400))
         for body in ([], {"events": 7}, {"events": [7]}): self.assertEqual(self.call("POST", "/v1/events", body)[0], 400, body)
+
+    def test_plain_push_cannot_finish_what_publish_began(self):
+        ledger, sha = self.check(1); events, runs, _ = self.record(ledger)
+        self.assertEqual(self.post([{k: v for k, v in events[0].items() if k != "seq"}], runs=runs)[0], 201)      # publish broke off after the claim
+        shutil.rmtree(os.path.join(self.dir, "evidence")); self.sends(False)
+        with self.assertRaises(urllib.error.HTTPError) as no: push(ledger, self.base, "key-acme")
+        no.exception.close(); self.assertEqual((no.exception.code, self.verdict(sha)[0]), (400, 404))
+
+    def test_plain_push_may_say_that_a_check_broke_off(self):
+        ledger, sha = self.check(1); self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0); self.assertEqual(self.verdict(sha)[1]["result"], "PASS")
+        self.check(1, broken_off=True); self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 3)
+        push(ledger, self.base, "key-acme"); self.assertEqual(self.verdict(sha)[0], 404)        # publish left no mark behind: this was a plain push
+        path = os.path.join(self.dir, "mixed.db"); self.check(2, broken_off=True, ledger="mixed.db"); led = Ledger(path)
+        with contextlib.closing(led.db): verify(led, None, {"actor": "a", "revision": "f" * 40}, self.CONTRACT, lambda *_: ({}, "{}"), actor="a")
+        self.assertGreater(push(path, self.base, "key-globex")["pushed"], 2)                    # other checks in the same ledger still go
 
     def test_the_other_commands_need_no_unix(self):
         r = subprocess.run([sys.executable, "-c", "import sys; sys.modules['fcntl'] = None; import verify_cli; sys.exit(verify_cli.main(['--version']))"], capture_output=True, text=True)

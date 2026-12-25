@@ -2,7 +2,7 @@
 
 Not on the server, so not checked by it: the evidence files (only that the record names their hashes) and the body of the contract
 (only that the claim names its hash). `verify engineering publish` checks both, where they are and for every finished check, before it
-sends anything. `verify push` does not, so the server takes no check of a candidate from it. That keeps a mistake out, not a lie: whoever
+sends anything. `verify push` does not, so the server does not take the end of a check of a candidate from it. That keeps a mistake out, not a lie: whoever
 holds the tenant's own key writes the tenant's record, and could name evidence that never was.
 A record that lost its newest events, or that never got them, looks like a shorter record: that cannot be seen here either."""
 import json, re
@@ -17,12 +17,16 @@ def _json(text):
     except (TypeError, ValueError, RecursionError): return None
 
 
-def claimed(body):
-    """Whether a request to store events brings the check of an engineering candidate."""
+def unexamined(store, tenant, body):
+    """Whether a request to store events brings the end of a check of a candidate; its claim may have come earlier. A claim alone is
+    welcome from anyone: it can only end an older PASS, never make one."""
     batch = _json(body)
     events = batch.get("events") if isinstance(batch, dict) else None
-    return any(isinstance(claim := _json(e.get("payload_json")), dict) and "candidateSha256" in claim
-               for e in (events if isinstance(events, list) else []) if isinstance(e, dict) and e.get("type") == "action_claimed")
+    events = [e for e in (events if isinstance(events, list) else []) if isinstance(e, dict)]
+    ended = {e["run_id"] for e in events if e.get("type") == "verdict_final" and isinstance(e.get("run_id"), str)}
+    here = {e.get("run_id") for e in events if e.get("type") == "action_claimed" and isinstance(e.get("run_id"), str)}
+    if ended - here: events += store.events(tenant)      # ponytail: the whole chain, but only when a plain push was cut inside a check
+    return any(e.get("type") == "action_claimed" and e.get("run_id") in ended and isinstance(claim := _json(e.get("payload_json")), dict) and "candidateSha256" in claim for e in events)
 
 
 def verdict(store, tenant, candidate):

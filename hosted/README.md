@@ -35,7 +35,7 @@ A tenant key reads and writes. A reader key (below) opens `GET /v1/engineering-v
   hash, or when the record names no evidence or contract hash.
   The server **cannot** check the evidence files and the body of the contract, because it does not have them, and cannot see that the
   newest events of a ledger were never sent. `verify engineering publish` checks the first two, for every finished check in the ledger,
-  before it sends. `verify push` does not, so `POST /v1/events` answers **400** to a check of a candidate without the header
+  before it sends. `verify push` does not, so `POST /v1/events` answers **400** to a finished check of a candidate without the header
   `X-Verify-Publish: engineering`, which only `publish` sends. A reader therefore trusts the holder of the tenant's key, as with every
   record here: the server shows that a record was not changed after it was sent, not that its evidence was true.
 

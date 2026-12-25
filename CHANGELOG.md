@@ -3,6 +3,7 @@
 - `verify engineering`: checks one code change against what was authorized: exact commits, only the allowed files, the project's tests and own examples in closed containers. See `docs/GIT-CHANGE.md`
 - `verify engineering publish`: sends a ledger whose verdict on one candidate is whole to the hosted ledger, and reads the verdict back. The `verify` command now starts in the new package `verify_cli`; `python -m verify` is unchanged and does not have `publish`
 - Hosted: `GET /v1/engineering-verdicts/{candidate sha256}`, and reader keys (`add-reader-key`, `revoke-reader-key`) that open this route only. `POST /v1/events` takes a finished check of a candidate from `verify engineering publish` only, not from `verify push`. An existing Postgres database needs the last block of `hosted/schema.postgres.sql`
+- Fixed: `verify engineering read` gave PASS for a record whose run had been pointed at a copy of the contract under another name; it now gives INCONCLUSIVE, as `publish` and the hosted route already did. It also reads the record in one view, so an entry written by someone else during the reading no longer turns a sound PASS into INCONCLUSIVE
 - `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
 
 ## 0.5.0 (2026-12-24)

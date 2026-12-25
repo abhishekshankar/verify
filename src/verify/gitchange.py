@@ -402,6 +402,7 @@ def read(ledger, candidate_sha256):
     if not Path(ledger).is_file(): return None
     with contextlib.closing(Ledger(str(ledger)).db) as db:
         led = Ledger.__new__(Ledger); led.db = db
+        db.execute("BEGIN")      # one view of the record for everything read below, whatever is written meanwhile
         run = claim = None
         for rid, body in db.execute("SELECT run_id, payload_json FROM event WHERE type='action_claimed' ORDER BY seq DESC"):
             claim = json.loads(body)
@@ -415,6 +416,8 @@ def read(ledger, candidate_sha256):
         kept = lambda h: (q := Path(ledger).resolve().parent / "evidence" / f"{h}.json").is_file() and sha256(q.read_bytes()) == h
         intact = (led.verify_chain() and there == (written, written) and own == [run, "verdict_final"] and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and
                   digest(claim["candidate"]) == candidate_sha256 and sha256(cbody.encode()) == chash == claim.get("contractSha256") and
+                  # no hash covers the run row: the contract it names must be the one that was authorized
+                  (v not in RESULT or claim["assignment"]["engineering"]["tests"]["verifier"]["contract"] == f"{cid}@{cver}") and
                   (v == "blocked" or bool(proof) and all(map(kept, proof))))
     return {"schema": VERDICT, "runId": run, "contract": f"{cid}@{cver}", "contractSha256": chash, "packageSha256": claim["packageSha256"],
             "assignmentSha256": claim["assignmentSha256"], "candidateSha256": candidate_sha256, "baseRevision": claim["candidate"].get("baseRevision"),

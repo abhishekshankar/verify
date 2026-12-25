@@ -392,11 +392,14 @@ class Export(Base):
         ok, n, head = verify_export(body.decode().splitlines())
         self.assertEqual((ok, n, head, h["X-Chain-Head"]), (True, 5, evs[-1]["hash"], evs[-1]["hash"]))
 
-    @unittest.expectedFailure
     def test_export_with_tombstones_verifies_offline(self):
-        """Known, not fixed: verify.core.verify_export recomputes tombstoned events from a null payload and fails."""
-        self.seed(old=True); self.store.purge("acme", 400)
-        self.assertTrue(verify_export(self.call("GET", "/v1/export", raw=True)[1].decode().splitlines())[0])
+        """Fixed: verify_export recomputed tombstoned events from a null payload and failed. It now names them, when asked to."""
+        evs = self.seed(old=True); self.store.purge("acme", 400)
+        lines, erased = self.call("GET", "/v1/export", raw=True)[1].decode().splitlines(), []
+        ok, n, head = verify_export(lines, erased)
+        self.assertEqual((ok, n, head, len(erased)), (True, len(evs), evs[-1]["hash"], self.chain()["tombstoned"]))
+        self.assertGreater(len(erased), 0)
+        self.assertFalse(verify_export(lines)[0])   # who does not ask is not told "ok"
 
 
 @pg_only

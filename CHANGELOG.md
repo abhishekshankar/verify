@@ -1,4 +1,7 @@
 # Changelog
+## Unreleased
+- `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
+
 ## 0.5.0 (2026-12-24)
 - `rest`: a reader for any JSON REST API, described in the contract (`source`: url, credential, JSON Pointers). GET only, https only (http for localhost), redirects not followed, claim values percent-encoded. The operator sets the host (`JIRA_VERIFY_HOST`), and a credential goes only to the host of its own system. A field that is absent blocks unless the contract calls it optional, so a typo cannot pass a check
 - `sql`: a reader for SQLite and PostgreSQL (`pip install 'verify-outcomes[postgres]'`), one read-only SELECT with bound values; two rows for one record block

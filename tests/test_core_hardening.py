@@ -369,6 +369,39 @@ class TestNativeCallerOwnedTransaction(unittest.TestCase):
         self.assertEqual(self.counts(other)[3], 1)
 
 
+class TestErasedContent(unittest.TestCase):
+    """Events whose content a hosted ledger erased: linked, never recomputed, always reported."""
+    def setUp(self):
+        led = open_ledgers(self)
+        self.dir = tempfile.TemporaryDirectory(); self.addCleanup(self.dir.cleanup)
+        for i in range(4): led.event("r1", "note", {"i": i})
+        self.rows = [json.loads(l) for l in export_lines(led)]
+        for r in self.rows[:2]: r.update(payload_json=None, tombstoned_at="2026-12-01T00:00:00Z", payload_sha256="0" * 64)
+
+    def check(self, rows):
+        erased = []
+        return verify_export([json.dumps(r) + "\n" for r in rows], erased)[0], erased
+
+    def test_reported_and_still_linked(self):
+        self.assertEqual(self.check(self.rows), (True, [1, 2]))
+        self.assertFalse(verify_export([json.dumps(r) + "\n" for r in self.rows])[0])
+
+    def test_what_still_fails(self):
+        def changed(i, **over): return [{**r, **over} if k == i else r for k, r in enumerate(self.rows)]
+        for name, rows in {"no tombstone": changed(0, tombstoned_at=None), "empty tombstone": changed(0, tombstoned_at=""), "hash not of the chain": changed(1, hash="a" * 64),
+                           "hash no hash": changed(0, hash="x"), "link broken": changed(1, prev_hash="b" * 64), "erased event left out": self.rows[1:],
+                           "content present but wrong": changed(2, payload_json="{}"), "content present, marked erased": changed(2, payload_json="{}", tombstoned_at="2026-12-01")}.items():
+            with self.subTest(name): self.assertFalse(self.check(rows)[0])
+
+    def test_the_command_says_which(self):
+        path = os.path.join(self.dir.name, "e.jsonl")
+        with open(path, "w") as f: f.writelines(json.dumps(r) + "\n" for r in self.rows)
+        from verify import cli
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out): self.assertEqual(cli.main(["ledger", "verify", path]), 0)
+        self.assertIn("2 of them had their content erased (seq 1, 2)", out.getvalue())
+
+
 class TestCliVerifyExportBytes(unittest.TestCase):
     def test_invalid_bytes_broken(self):
         from verify import cli

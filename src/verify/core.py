@@ -184,7 +184,7 @@ def _undo_savepoint(db, name):
 
 HOSTED_EXPORT_KEYS = frozenset({"payload_sha256", "tombstoned_at"})
 
-def verify_export(lines):
+def verify_export(lines, erased=None):
     """Check an exported JSONL ledger offline. Returns (ok, events, head). Never raises on bad input.
     Each line may be str, bytes or bytearray (bytes are decoded by json.loads; malformed bytes fail closed).
 
@@ -192,6 +192,10 @@ def verify_export(lines):
     fields, non-positive or non-strictly-increasing seq (gaps allowed; seq is SQLite-emitted metadata and
     is not part of the hash), blank lines before the chain_head line, and anything but whitespace after it.
     Trailing whitespace (including blank lines after the chain_head line) is permitted.
+
+    A hosted ledger can erase the content of old events (payload_json null, tombstoned_at set). Their hash cannot
+    be recomputed, only its place in the chain checked: anything else in such a line may have been changed. An
+    export with one fails, unless the caller passes a list as `erased`; it then gets the seq of each, to report.
 
     LIMITATION: this checks internal integrity only (hash links and the final head matching the last
     event). It cannot authenticate who produced the export, nor prove it is complete (e.g. a truncated
@@ -220,10 +224,16 @@ def verify_export(lines):
         if any(e.get(k) is not None and not isinstance(e[k], str) for k in HOSTED_EXPORT_KEYS): return False, n, None
         seq = e["seq"]
         if not isinstance(seq, int) or isinstance(seq, bool) or seq <= last_seq: return False, n, None
-        if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "payload_json", "prev_hash", "hash")): return False, n, None
+        if not all(isinstance(e[k], str) for k in ("run_id", "type", "at", "clock_source", "prev_hash", "hash")): return False, n, None
+        gone = erased is not None and e["payload_json"] is None and bool(e.get("tombstoned_at"))
+        if not gone and not isinstance(e["payload_json"], str): return False, n, None
         if e["evidence_hash"] is not None and not isinstance(e["evidence_hash"], str): return False, n, None
         row = {k: e[k] for k in Ledger.EVENT_KEYS}
-        if e["prev_hash"] != prev or e["hash"] != hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest():
+        if e["prev_hash"] != prev: return False, n, None
+        if gone:
+            if not re.fullmatch(r"[0-9a-f]{64}", e["hash"]): return False, n, None
+            erased.append(seq)
+        elif e["hash"] != hashlib.sha256((prev + json.dumps(row, sort_keys=True)).encode()).hexdigest():
             return False, n, None
         prev, n, last_seq = e["hash"], n + 1, seq
     return head is not None and head == prev, n, head

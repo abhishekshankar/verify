@@ -103,8 +103,12 @@ def main(argv=None):
         if out is not sys.stdout: out.close(); print(f"chain head {head}")
         return 0
     if a[:2] == ["ledger", "verify"] and len(a) == 3:
-        with open(a[2], "rb") as f: ok, n, head = verify_export(f)
+        erased = []
+        with open(a[2], "rb") as f: ok, n, head = verify_export(f, erased)
         print(f"{n} events, chain {'intact' if ok else 'BROKEN'}" + (f", head {head}" if ok else ""))
+        if ok and erased:
+            print(f"{len(erased)} of them had their content erased (seq {', '.join(map(str, erased[:20]))}{', ...' if len(erased) > 20 else ''}): "
+                  "their place in the chain is checked, but what else those lines say cannot be")
         return 0 if ok else 1
     if a[:1] == ["check"] and len(a) in (3, 5) and (len(a) == 3 or a[3] == "--ledger"):
         return check(a[1], a[2], *a[4:5])

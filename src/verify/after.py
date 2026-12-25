@@ -32,10 +32,10 @@ def standing(ledger, run_ids=None):
     out = []
     events = {}
     one = next(iter(run_ids)) if run_ids is not None and len(run_ids) == 1 else None      # a re-check asks for one run: do not read the rest
-    for run_id, type_, at, payload in ledger.db.execute("SELECT run_id, type, at, payload_json FROM event WHERE ? IS NULL OR run_id = ? ORDER BY seq", (one, one)):
+    for run_id, type_, at, payload in ledger.db.execute(f"SELECT run_id, type, at, payload_json FROM event {'WHERE run_id = ?' if one else ''} ORDER BY seq", (one,) if one else ()):
         if type_ in CHANGES or type_ in ("verdict_final", "recheck_blocked", "human_ack"): events.setdefault(run_id, []).append((type_, at, json.loads(payload)))
-    rows = ledger.db.execute("""SELECT v.run_id, v.verdict, v.level_reached, v.independence, v.reasons_json, r.contract_id, r.contract_version, r.subject_ref, r.actor, r.started_at, c.body_json
-                                FROM verdict v JOIN run r ON r.run_id = v.run_id JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version ORDER BY v.final_event_seq""").fetchall()
+    rows = ledger.db.execute(f"""SELECT v.run_id, v.verdict, v.level_reached, v.independence, v.reasons_json, r.contract_id, r.contract_version, r.subject_ref, r.actor, r.started_at, c.body_json
+                                FROM verdict v JOIN run r ON r.run_id = v.run_id JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version {'WHERE v.run_id = ?' if one else ''} ORDER BY v.final_event_seq""", (one,) if one else ()).fetchall()
     for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
         contract, now, since, last, why, history, blocked, acks, final, state = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None

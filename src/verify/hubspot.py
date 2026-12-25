@@ -6,7 +6,7 @@ Env (never in code or chat):
 Checks a RevOps agent's claim "deal moved to Closed Won for $X, linked to company Y".
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, verify
+from .core import Blocked, Ledger, url_id, verify, wait_for
 
 CONTRACT = {
     "id": "deal.closed_won.hubspot", "version": "1.0.0", "owner": "revops",
@@ -29,8 +29,7 @@ def hs_http(token):
             with urllib.request.urlopen(req, timeout=20) as r: return r.status, json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 404: return 404, {}
-            ra = e.headers.get("Retry-After")
-            raise Blocked(f"hubspot HTTP {e.code}", retry_after=float(ra) if ra else None)
+            raise Blocked(f"hubspot HTTP {e.code}", retry_after=wait_for(e.headers))
         except urllib.error.URLError as e:
             raise Blocked(f"hubspot unreachable: {e.reason}")
     return http
@@ -38,7 +37,7 @@ def hs_http(token):
 
 def make_reader(http):
     def reader(_unused, claim):
-        st, d = http("GET", f"/crm/v3/objects/deals/{claim['deal']}?properties=dealstage,amount&associations=companies")
+        st, d = http("GET", f"/crm/v3/objects/deals/{url_id(claim['deal'])}?properties=dealstage,amount&associations=companies")
         p = d.get("properties", {}) if st == 200 else {}
         # HubSpot v3 lists one company twice (deal_to_company + deal_to_company_unlabeled): dedupe, keep order
         companies = list(dict.fromkeys(a["id"] for a in d.get("associations", {}).get("companies", {}).get("results", []))) if st == 200 else []

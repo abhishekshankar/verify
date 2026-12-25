@@ -10,6 +10,7 @@ Field names come from each project's own documentation or source: LangSmith's ru
 or from Phoenix's REST API, the OpenAI Agents SDK's span export, Temporal's history JSON. Braintrust's were only confirmed in part.
 """
 import base64, hashlib, json, re
+from collections import Counter
 from datetime import datetime, timezone
 from .after import CHANGES
 from .core import claim_fields
@@ -42,7 +43,7 @@ def _when(v, unit=1, utc=False):
 
 def _call(raw, id_, trace, tool, input_, output, error, started, ended, done=None):
     done = ended is not None if done is None else done
-    return {"id": str(id_), "trace": str(trace or ""), "tool": str(tool or ""), "input": input_, "output": output, "error": error if error is None or isinstance(error, str) else json.dumps(error, sort_keys=True),
+    return {"id": "" if id_ is None else str(id_), "trace": str(trace or ""), "tool": str(tool or ""), "input": input_, "output": output, "error": error if error is None or isinstance(error, str) else json.dumps(error, sort_keys=True),
             "state": "error" if error else "done" if done else "unfinished", "started_at": started, "ended_at": ended,
             "sha256": hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()}
 
@@ -129,10 +130,11 @@ def temporal(doc):
         for kind in ("Completed", "Failed", "TimedOut", "Canceled"):
             a = _dict(e.get(f"activityTask{kind}EventAttributes"))
             if a: ends[str(a.get("scheduledEventId"))] = (kind, a, e)
-    start = next((e for e in events if e.get("workflowExecutionStartedEventAttributes")), {})
-    first = _dict(start.get("workflowExecutionStartedEventAttributes"))
+    start = next((e for e in events if e.get("workflowExecutionStartedEventAttributes")), None)
+    if start is None and any(e.get("activityTaskScheduledEventAttributes") for e in events): raise ValueError("a history without its first event: nobody can tell which workflow it is of")
+    first = _dict((start or {}).get("workflowExecutionStartedEventAttributes"))
     # a workflow id is used again and again: only with the run it names one execution
-    trace = "/".join(str(x) for x in (first.get("workflowId"), first.get("originalExecutionRunId") or first.get("firstExecutionRunId") or _when(start.get("eventTime"))) if x)
+    trace = "/".join(str(x) for x in (first.get("workflowId"), first.get("originalExecutionRunId") or first.get("firstExecutionRunId") or _when((start or {}).get("eventTime"))) if x)
     for e in events:
         a = _dict(e.get("activityTaskScheduledEventAttributes"))
         if not a: continue
@@ -192,12 +194,15 @@ def claims(calls, mapping, system):
     """mapping: {"tool": "refund_charge", "actor": "support-agent", "claim": {"refund_id": "/output/id", "amount": "/input/amount"}}
     or a list of these. Returns (claims, left_out), where left_out says why a call of that tool gave no claim."""
     out, left = [], []
+    same_id = Counter((t, i) for t, i, _ in {(c["trace"], c["id"], c["sha256"]) for c in calls})   # the same record twice is one
     for m in mapping if isinstance(mapping, list) else [mapping]:
         if set(m) - {"tool", "actor", "claim"} or not isinstance(m.get("tool"), str) or not isinstance(m.get("claim"), dict) or not m["claim"] \
                 or not all(isinstance(p, str) and p.startswith(("/input", "/output")) for p in m["claim"].values()):
             raise ValueError('a mapping has tool, claim (field -> "/input/..." or "/output/...") and perhaps actor')
         for c in calls:
             if c["tool"] != m["tool"]: continue
+            if c["state"] != "error" and (not c["id"] or same_id[c["trace"], c["id"]] > 1):
+                left.append({"id": c["id"], "claimed": c["state"] == "done", "why": "it has no id of its own, so nobody can tell whether it was looked at"}); continue
             values = {k: point(c, p) for k, p in m["claim"].items()}
             gone = [k for k, v in values.items() if v is ABSENT or v is None or isinstance(v, (dict, list))]
             if c["state"] == "error": left.append({"id": c["id"], "claimed": False, "why": "the tool itself reported an error, so nothing was claimed"})

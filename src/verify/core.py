@@ -91,7 +91,18 @@ def checks(contract):
         for i, c in enumerate(contract.get(g, [])): yield f"{g}[{i}]", c
     for i, state in enumerate(contract.get("any_of", [])):
         for j, c in enumerate(state["checks"]): yield f"any_of[{i}].checks[{j}]", c
-    for i, c in enumerate(contract.get("attribution", {}).get("checks", [])): yield f"attribution.checks[{i}]", c
+    a = contract.get("attribution")                              # before 0.6 anything could stand here, and was not looked at
+    for i, c in enumerate(a.get("checks", []) if isinstance(a, dict) else []): yield f"attribution.checks[{i}]", c
+
+def url_id(v):
+    """An id from a claim, as one piece of a URL. The actor writes the claim: "123?archived=true" is a question of its own."""
+    if isinstance(v, bool) or not isinstance(v, (str, int)) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", str(v)): raise Blocked("the claim holds an id that is none: letters, digits, _ and - only")
+    return str(v)
+
+def wait_for(headers):
+    """Seconds from Retry-After. It can also be a date; then nobody knows how long, and the usual wait counts."""
+    v = headers.get("Retry-After") or ""
+    return float(v) if re.fullmatch(r"[0-9]{1,6}(\.[0-9]+)?", v) else None
 
 def subject_field(contract): return contract.get("subject_present", "refund.amount")
 
@@ -102,8 +113,10 @@ def read_subject(contract, fields):
 def preconditions_held(contract, fields, claim):
     """Did this readback see every precondition hold? A field nobody read, or one that cannot be compared, does not show it, and
     neither does a record that is not there: its empty fields are not "not refunded yet"."""
-    subject, own = fields.get(subject_field(contract)), subject_field(contract).split(".")[0] + "."
-    def seen(path): return path in fields and (bool(subject) or (fields[path] is not None and not (subject is False and path.startswith(own))))
+    there, own = bool(fields.get(subject_field(contract))), subject_field(contract).split(".")
+    def seen(path):
+        if there or path not in fields: return path in fields
+        return fields[path] is not None and len(own) > 1 and "." in path and path.split(".")[0] != own[0]   # of another record, that says something
     try: return all(seen(c["path"]) and bool(OPS[c["op"]](fields[c["path"]], resolve(c.get("value"), claim))) for c in contract["preconditions"])
     except TypeError: return False
 
@@ -174,6 +187,7 @@ CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id T
 CREATE TABLE IF NOT EXISTS verdict(run_id TEXT PRIMARY KEY, verdict TEXT NOT NULL
   CHECK (verdict IN ('pass','fail','inapplicable','not_observed','blocked')),
   level_reached TEXT NOT NULL, independence TEXT NOT NULL, reasons_json TEXT NOT NULL, final_event_seq INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS event_run ON event(run_id);
 """
 
 class Ledger:
@@ -394,8 +408,9 @@ def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=Fals
             wait = min(e.retry_after if e.retry_after is not None else max(1, wait) * 2 ** attempt, 60)   # backoff, capped
             r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
             continue
-        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as e:   # a line that breaks off, a page that is no JSON
-            why = f"no usable answer from the system of record ({type(e).__name__})"                   # the message itself can hold the host
+        except BadClaim: raise
+        except (OSError, http.client.HTTPException, ValueError) as e:   # a line that breaks off, a page that is no JSON, an id no URL can hold
+            why = f"no usable answer from the system of record ({type(e).__name__})"   # the message itself can hold the host
             ledger.event(run_id, "readback_blocked", {"error": why, "retry_after": None})
             wait = min(max(1, wait) * 2 ** attempt, 60)
             r = {"verdict": "blocked", "level": "L0", "reasons": [why]}

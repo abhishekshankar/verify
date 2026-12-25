@@ -1,12 +1,12 @@
 """0.6: what happens after the verdict, whether a contract is any good, and claims from other tools' traces. Offline."""
-import base64, contextlib, io, json, os, sys, tempfile, unittest
+import base64, contextlib, io, json, os, sqlite3, sys, tempfile, unittest
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 from verify import after, cli, contract, core, rest, traces, trial
-from verify.core import Blocked, Ledger, judge, run
+from verify.core import BadClaim, Blocked, Ledger, judge, run
 
 GOOD = {"r.found": True, "r.state": "paid", "r.amount": 50, "r.count": 1}
 
@@ -282,8 +282,8 @@ class Checks(unittest.TestCase):
 
 
 class WhatTheSecondReviewFound(Base):
-    PRE = [{"path": "r.state", "op": "eq", "value": "paid"}]
-    def refunded(self, **k): return make(preconditions=self.PRE, postconditions=[{"path": "r.amount", "op": "eq", "value": "{amount}"}], forbidden=[], subject_present="r.amount", **k)
+    PRE = [{"path": "c.state", "op": "eq", "value": "paid"}]         # of the charge, another record than the refund
+    def refunded(self, **k): return make(preconditions=self.PRE, scope=[*make()["scope"], "c.state"], postconditions=[{"path": "r.amount", "op": "eq", "value": "{amount}"}], forbidden=[], subject_present="r.amount", **k)
 
     def test_a_correction_to_another_end_state_starts_the_time_again(self):
         c = make(postconditions=[], stable_for_s=1000, required_level="L4", any_of=[{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("paid", "credited")])
@@ -303,7 +303,7 @@ class WhatTheSecondReviewFound(Base):
             self.assertEqual(run(Ledger(":memory:"), None, c, make(), World())["independence"], "degraded", (end, start))
 
     def test_preconditions_that_held_once_are_not_asked_again(self):
-        before, done = {**GOOD, "r.amount": None}, {**GOOD, "r.state": "refunded"}
+        before, done = {**GOOD, "c.state": "paid", "r.amount": None}, {**GOOD, "c.state": "refunded"}
         self.world.fields = before; r = self.go(self.refunded()); self.assertEqual(r["verdict"], "not_observed")
         self.world.fields = Blocked("down"); self.again(r)
         self.world.fields = done; self.assertEqual((self.again(r)["type"], self.now(r)["holds"]), ("late_arrival", True))
@@ -312,13 +312,13 @@ class WhatTheSecondReviewFound(Base):
         self.world.fields = Blocked("down"); r = self.go(self.refunded(version="3"))
         self.world.fields = {**before, "r.amount": True}; self.assertEqual(self.again(r)["type"], "recheck_blocked"); self.world.fields = done; self.assertEqual(self.again(r)["now"], "pass")
         # a precondition that could not be compared, or was not read, has not been seen to hold
-        for state in ({"r.state": 5, "r.amount": None, "r.found": True}, {"r.amount": None}):
-            c = self.refunded(version=str(state)); c["preconditions"] = [{"path": "r.state", "op": "gt", "value": "paid"}]; self.world.fields = state; r = self.go(c)
+        for state in ({"c.state": 5, "r.amount": None, "r.found": True}, {"r.amount": None}):
+            c = self.refunded(version=str(state)); c["preconditions"] = [{"path": "c.state", "op": "gt", "value": "paid"}]; self.world.fields = state; r = self.go(c)
             self.assertFalse(self.now(r)["preconditions_held"], state)
 
     def test_scores_of_preconditions_stay(self):
         c = self.refunded(max_attempts=2); c["preconditions"] = [{**self.PRE[0], "target": "authorised_action"}]
-        answers = iter([{**GOOD, "r.amount": None}, {**GOOD, "r.state": "refunded"}])
+        answers = iter([{**GOOD, "c.state": "paid", "r.amount": None}, {**GOOD, "c.state": "refunded"}])
         self.assertEqual(run(self.led, None, CLAIM, c, lambda *_: (next(answers), "{}"))["targets"], {"authorised_action": [1, 1]})
 
     def test_a_source_of_somebodys_own(self):
@@ -357,7 +357,7 @@ class WhatTheSecondReviewFound(Base):
             self.assertIn("a target cannot be scored here", contract.validate(make(**more))[0])
 
     def test_the_subject(self):
-        c = make(scope=["r.state"], postconditions=self.PRE, forbidden=[]); del c["subject_present"]
+        c = make(scope=["r.state"], postconditions=[{"path": "r.state", "op": "eq", "value": "paid"}], forbidden=[]); del c["subject_present"]
         self.world.fields = {"r.state": "paid", "refund.amount": 4711}; self.assertEqual(self.go(c)["verdict"], "pass"); self.assertNotIn("4711", exported(self.led))
         self.world.fields = {"r.state": "paid"}; r = self.go(c); self.assertEqual(r["verdict"], "blocked"); self.assertIn("refund.amount was not read", r["reasons"][0])
 
@@ -441,16 +441,78 @@ class WhatTheThirdReviewFound(Base):
         ticket, told = {"ticket": {"status": "solved", "requester_id": 1, "tags": []}}, {"public": True, "author_id": 2, "body": "refund sent"}
         def read(st, sc, comments): return zendesk.make_reader(lambda _m, path: (sc, comments) if "comments" in path else (st, ticket if st == 200 else {}))(None, {"ticket": 5})[0]
         self.assertEqual(read(200, 200, {"comments": [told]})["ticket.last_public_reply"], "refund sent"); self.assertIsNone(read(200, 200, {"comments": []})["ticket.last_public_reply"])
-        for more in ({"next_page": "x"}, {"meta": {"has_more": True}}): self.assertNotIn("ticket.last_public_reply", read(200, 200, {"comments": [told], **more}))
+        for more in ({"next_page": "x"}, {"meta": {"has_more": True}}):
+            part = read(200, 200, {"comments": [told], **more}); self.assertNotIn("ticket.last_public_reply", part); self.assertNotIn("ticket.public_agent_replies", part)
         gone = read(200, 404, {}); self.assertNotIn("ticket.last_public_reply", gone); self.assertNotIn("ticket.public_agent_replies", gone); self.assertFalse(read(404, 404, {})["ticket.exists"])
+
+
+class WhatTheFourthReviewFound(Base):
+    def test_an_absent_record_says_nothing_whatever_its_fields_hold(self):
+        def two(first, then, **k):
+            answers = iter([first, then]); c = make(version=json.dumps([first, k], sort_keys=True), max_attempts=2, forbidden=[], scope=None, **k); del c["scope"]
+            return run(self.led, None, CLAIM, c, lambda *_: (next(answers), "{}"))["verdict"]
+        open_, pre = {**GOOD, "r.disputed": 1}, [{"path": "r.disputed", "op": "ne", "value": 1}]
+        for nothing in (0, False, "", "none", None): self.assertEqual(two({"r.found": None, "r.disputed": nothing}, open_, preconditions=pre), "inapplicable", nothing)
+        self.assertEqual(two({"r.found": None, "disputed": 0}, {**GOOD, "disputed": 1}, preconditions=[{**pre[0], "path": "disputed"}]), "inapplicable")        # nobody can tell whose field that is
+        self.assertEqual(two({"found": None, "c.disputed": 0}, {**GOOD, "found": 1, "c.disputed": 1}, preconditions=[{**pre[0], "path": "c.disputed"}], subject_present="found"), "inapplicable")
+        self.assertEqual(two({"r.found": None, "c.disputed": None}, {**GOOD, "c.disputed": 1}, preconditions=[{**pre[0], "path": "c.disputed"}]), "inapplicable")  # that one is not there either
+        self.assertEqual(two({"r.found": None, "c.disputed": 0}, {**GOOD, "c.disputed": 1}, preconditions=[{**pre[0], "path": "c.disputed"}]), "pass")
+
+    def test_an_id_that_is_none(self):
+        from verify import hubspot, intercom, stripe, zendesk
+        asked = []
+        def http(*a): asked.append(a); return 404, {}
+        readers = [(hubspot.make_reader(http), "deal"), (intercom.make_reader(http), "conversation"), (zendesk.make_reader(http), "ticket"), (stripe.make_reader(http, "k"), "refund_id"), (stripe.make_reader(http, "k"), "charge_id")]
+        for odd in ("123?archived=true", "1/../2", "..", "", "re_3Nf\u2026", "1&x=2", "1%2F2", True, None, ["1"], "x" * 201, "1\n"):
+            for reader, key in readers:
+                with self.assertRaises(Blocked, msg=(key, odd)): reader(None, {"refund_id": "re_1", "charge_id": "ch_1", key: odd})
+        self.assertFalse([a for a in asked if "re_1" not in str(a)])
+        for reader, key in readers: reader(None, {"refund_id": "re_1", "charge_id": "ch_1", key: 12})
+
+    def test_when_to_come_back(self):
+        from verify.core import wait_for
+        self.assertEqual([wait_for({"Retry-After": v}) for v in ("5", "1.5", "Wed, 21 Oct 2026 07:28:00 GMT", "-1", "nan", "inf", "", None)] + [wait_for({})], [5, 1.5] + [None] * 7)
+
+    def test_whatever_stripe_or_a_proxy_says_no_with(self):
+        import urllib.error
+        from verify import stripe
+        for body, said in ((b'{"error": {"message": "No such charge"}}', "No such charge"), (b'{"error": "x"}', "no reason given"), (b"<html>", "no reason given"), (b"[]", "no reason given"), (b"null", "no reason given")):
+            with mock.patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError("u", 403, "no", {}, io.BytesIO(body))), self.assertRaises(Blocked) as e: stripe.stripe_http("k", "GET", "/charges/ch_1")
+            self.assertEqual(str(e.exception), f"stripe HTTP 403: {said}")
+
+    def test_a_value_no_url_can_hold_is_an_outage(self):
+        self.world.fields = UnicodeEncodeError("ascii", "\u2026", 0, 1, "x"); self.assertEqual(self.go()["verdict"], "blocked")
+        self.world.fields = BadClaim("no such currency")
+        with self.assertRaises(BadClaim): self.go()
+
+    def test_attribution_in_an_old_contract_can_be_anything(self):
+        r = self.go(); body = json.loads(self.led.db.execute("SELECT body_json FROM contract").fetchone()[0]); self.led.db.execute("UPDATE contract SET body_json = ?", (json.dumps({**body, "attribution": "by the agent"}),))
+        self.assertTrue(self.now(r)["holds"]); after.report(self.led)
+
+    def test_one_run_is_found_without_reading_the_ledger(self):
+        plan = str(self.led.db.execute("EXPLAIN QUERY PLAN SELECT * FROM event WHERE run_id = ?", ("x",)).fetchall()); self.assertIn("event_run", plan)
+        a, b = self.go(), self.go(); self.assertEqual([s["run_id"] for s in after.standing(self.led, {a["run_id"]})], [a["run_id"]]); self.assertEqual(len(after.standing(self.led, {a["run_id"], b["run_id"]})), 2); self.assertEqual(after.standing(self.led, set()), [])
+
+    def test_calls_without_an_id_of_their_own(self):
+        run_ = EXPORTS["langsmith"][0]["child_runs"][0]; claim = {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}
+        def left(*runs): out, gone = traces.claims(traces.langsmith(list(runs)), claim, "langsmith"); return len(out), [x["claimed"] for x in gone]
+        self.assertEqual(left(run_), (1, [])); self.assertEqual(left(run_, run_), (2, []))                                  # exported twice
+        self.assertEqual(left({**run_, "id": None}), (0, [True])); self.assertEqual(left(run_, {**run_, "name2": "x"}), (0, [True, True])); self.assertEqual(left(run_, {**run_, "trace_id": "t9"}), (2, []))
+        events = EXPORTS["temporal"]["events"]
+        with self.assertRaises(ValueError): traces.temporal({"events": [e for e in events if not e.get("workflowExecutionStartedEventAttributes")]})
+
+    def test_lint_knows_what_an_empty_field_does(self):
+        def said(op, value, group="postconditions"): return any("is optional" in t for _, t in trial.lint({**make(source={**make()["source"], "optional": ["r.x"]}), group: [{"path": "r.x", "op": op, "value": value}]}))
+        self.assertEqual([said("absent", None), said("ne", "failed"), said("eq", None), said("in", [None, "a"]), said("eq", "a"), said("ne", None), said("in", ["a"]), said("gt", 5)], [True] * 4 + [False] * 4)
+        self.assertEqual([said("eq", "failed", "forbidden"), said("in", ["a"], "forbidden"), said("absent", None, "forbidden"), said("ne", "a", "forbidden")], [True, True, False, False])
 
 
 class AgainstTheDocs(unittest.TestCase):
     """What docs/CONTRACTS.md promises, written a second time as a small model, and random looks at one record compared with it."""
-    READ = {"A": {"r.found": True, "r.state": "A", "r.pre": 1}, "B": {"r.found": True, "r.state": "B", "r.pre": 1}, "fail": {"r.found": True, "r.state": "open", "r.pre": 1}, "nothing": {}, "down": Blocked("down"),
-            "A, too late": {"r.found": True, "r.state": "A", "r.pre": 0}, "missing": {"r.found": None, "r.state": None, "r.pre": 1}, "missing, too late": {"r.found": None, "r.state": None, "r.pre": 0}}
-    C = {"id": "pay", "version": "1", "owner": "o", "target_system": "x", "subject_ref": "pay:{id}", "subject_present": "r.found", "scope": ["r.found", "r.state", "r.pre"], "required_level": "L4", "settle_window_s": 0, "max_attempts": 1,
-         "preconditions": [{"path": "r.pre", "op": "eq", "value": 1}], "any_of": [{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("A", "B")]}
+    READ = {"A": {"r.found": True, "r.state": "A", "c.pre": 1}, "B": {"r.found": True, "r.state": "B", "c.pre": 1}, "fail": {"r.found": True, "r.state": "open", "c.pre": 1}, "nothing": {}, "down": Blocked("down"),
+            "A, too late": {"r.found": True, "r.state": "A", "c.pre": 0}, "missing": {"r.found": None, "r.state": None, "c.pre": 1}, "missing, too late": {"r.found": None, "r.state": None, "c.pre": 0}}
+    C = {"id": "pay", "version": "1", "owner": "o", "target_system": "x", "subject_ref": "pay:{id}", "subject_present": "r.found", "scope": ["r.found", "r.state", "c.pre"], "required_level": "L4", "settle_window_s": 0, "max_attempts": 1,
+         "preconditions": [{"path": "c.pre", "op": "eq", "value": 1}], "any_of": [{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("A", "B")]}
 
     def model(self, seen, held):
         if seen == "down": return "blocked", None, held
@@ -726,6 +788,21 @@ class CommandLine(unittest.TestCase):
     def test_days_and_due(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led)
         self.assertIn("# 0 read again", self.cli("recheck", self.led, "--due")[2]); self.assertIn("# 1 read again", self.cli("recheck", self.led, "--days", "1")[2])
+    def test_due_stays_red_until_it_is_back(self):
+        c = self.put("d.json", make(stable_for_s=1)); self.cli("check", c, self.claim, "--ledger", self.led); self.world.fields["r.state"] = "open"
+        later = datetime.now(timezone.utc) + timedelta(seconds=5)
+        with mock.patch("verify.core.now", lambda: later.isoformat()), mock.patch("verify.after.due", lambda led, at=None, due=after.due: due(led, later)):
+            for _ in range(3): code, out, _e = self.cli("recheck", self.led, "--due"); self.assertEqual((code, json.loads(out)["now"]), (1, "fail"))
+            self.world.fields["r.state"] = "paid"; self.assertEqual(self.cli("recheck", self.led, "--due")[0], 0)
+    def test_an_answer_of_another_shape_does_not_stop_the_others(self):
+        p, answer = self.put("b.jsonl", [CLAIM, {**CLAIM, "id": "2"}, {**CLAIM, "id": "3"}], True), {}
+        def world(_s, claim):
+            if claim["id"] == answer.get("odd"): return None.get("secret-host")
+            return dict(GOOD), "{}"
+        self.world = world; answer["odd"] = "2"; code, out, _ = self.cli("check-batch", self.c, p, "--ledger", self.led)
+        self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["pass", "error", "pass"])); self.assertIn("AttributeError", out); self.assertNotIn("secret", out)
+        answer["odd"] = "1"; code, out, _ = self.cli("recheck", self.led); self.assertEqual((code, [json.loads(x)["type"] for x in out.splitlines()]), (1, ["not_read", "reconfirmed"]))
+        with mock.patch("verify.cli.run", side_effect=sqlite3.OperationalError("disk full")), self.assertRaises(sqlite3.OperationalError): self.cli("check-batch", self.c, p, "--ledger", self.led)
     def test_register_first(self):
         self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0)
         self.assertEqual(self.cli("register", self.put("d.json", make()), "--ledger", self.led)[0], 2)           # same version, another body

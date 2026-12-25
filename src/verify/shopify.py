@@ -14,7 +14,7 @@ Docs:
   https://shopify.dev/docs/api/usage/versioning
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, verify
+from .core import Blocked, Ledger, verify, wait_for
 
 API_VERSION = "2026-10"   # pinned; Shopify supports each stable version for at least 12 months
 
@@ -60,8 +60,7 @@ def sh_http(shop, token):
         try:
             with urllib.request.urlopen(req, timeout=20) as r: return graphql_result(json.load(r))
         except urllib.error.HTTPError as e:
-            ra = e.headers.get("Retry-After")
-            raise Blocked(f"shopify HTTP {e.code}", retry_after=float(ra) if ra else None)
+            raise Blocked(f"shopify HTTP {e.code}", retry_after=wait_for(e.headers))
         except urllib.error.URLError as e:
             raise Blocked(f"shopify unreachable: {e.reason}")
     return http

@@ -19,7 +19,7 @@
   verify demo {local,stripe,zendesk}
   verify selfcheck
 """
-import json, os, sys
+import json, os, sqlite3, sys
 from datetime import datetime, timedelta, timezone
 from . import after, contract, hubspot, intercom, local, rest, shopify, sql, stripe, traces, trial, zendesk
 from . import __version__
@@ -64,6 +64,8 @@ def check(contract_path, claim_path, ledger_path="verify.db", raw_dir=None):
     return 0 if r["verdict"] == "pass" else 1
 
 
+BROKE = "the reader could not use what the system of record sent ({}). The others go on"   # the message itself can hold data
+
 def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None, raw_dir=None):
     c = contract.load(contract_path)
     led, reader = Ledger(ledger_path), reader or reader_for(c)
@@ -77,6 +79,8 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
                 if not isinstance(claim, dict): raise BadClaim("a claim is a JSON object")
                 r = run(led, None, claim, c, reader, actor_of(claim), raw_dir=raw_dir)
             except BadClaim as e: r = {"run_id": None, "verdict": "bad_claim", "level": "-", "reasons": [str(e)]}
+            except sqlite3.Error: raise                          # the ledger itself: nothing after this could be written down
+            except Exception as e: led._rollback(); r = {"run_id": None, "verdict": "error", "level": "-", "reasons": [BROKE.format(type(e).__name__)]}
             run_id, v, level, reasons = (r[k] for k in ("run_id", "verdict", "level", "reasons"))
             counts[v] = counts.get(v, 0) + 1
             print(json.dumps({"line": n, "run_id": run_id, "verdict": v, "level": level, "reasons": reasons}))
@@ -96,7 +100,7 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
         since = (datetime.now(timezone.utc) - timedelta(days=min(days, 36500))).isoformat()
         rows = [r for r in rows if r["started_at"] >= since]
     if only_due:
-        wanted = set(after.due(led)); rows = [r for r in rows if r["run_id"] in wanted]
+        wanted = set(after.due(led)); rows = [r for r in rows if r["run_id"] in wanted or (r["suspended"] and r["sustained"] is not None)]   # what is gone is reported until it is back
     bad = 0
     for r in rows:
         key = (r["contract"], r["version"])
@@ -104,7 +108,10 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
             try: readers[key] = reader_for(json.loads(led.db.execute("SELECT body_json FROM contract WHERE id=? AND version=?", key).fetchone()[0]))
             except SystemExit as e: readers[key] = str(e.code)   # no key here, or a reader of somebody's own: the other runs still count
         if isinstance(readers[key], str): got = {"type": "not_read", "was": r["now"], "now": r["now"], "reasons": [readers[key]]}
-        else: got = after.recheck(led, r["run_id"], readers[key], correction=correction, raw_dir=raw_dir)
+        else:
+            try: got = after.recheck(led, r["run_id"], readers[key], correction=correction, raw_dir=raw_dir)
+            except sqlite3.Error: raise
+            except Exception as e: led._rollback(); got = {"type": "not_read", "was": r["now"], "now": r["now"], "reasons": [BROKE.format(type(e).__name__)]}
         bad += (r["holds"] or r["suspended"] or got["was"] == "pass") and (got["now"] != "pass" or got["type"] in ("recheck_blocked", "not_read"))
         print(json.dumps({"run_id": r["run_id"], "subject": r["subject"], "verdict": r["verdict"], **got}))
     print(f"# {len(rows)} read again, {bad} of the passes no longer hold or could not be read", file=sys.stderr)

@@ -10,7 +10,7 @@ Live keys are refused.
     python3 -I stripe_demo.py --check   # offline check with a fake Stripe
 """
 import os, sys, tempfile, json, base64, urllib.request, urllib.parse, urllib.error, uuid
-from .core import Ledger, verify, Blocked
+from .core import Blocked, Ledger, url_id, verify
 
 CONTRACT = {
     "id": "refund.full.stripe", "version": "1.1.0", "owner": "support-ops",
@@ -40,7 +40,9 @@ def stripe_http(key, method, path, data=None):
         with urllib.request.urlopen(req, timeout=20) as r: return r.status, json.load(r)
     except urllib.error.HTTPError as e:
         if e.code == 404: return 404, {}
-        raise Blocked(f"stripe HTTP {e.code}: {json.load(e).get('error', {}).get('message', '')}")
+        try: said = json.load(e)["error"]["message"]
+        except (ValueError, KeyError, TypeError): said = "no reason given"   # a proxy's page
+        raise Blocked(f"stripe HTTP {e.code}: {said}")
     except urllib.error.URLError as e:
         raise Blocked(f"stripe unreachable: {e.reason}")
 
@@ -59,9 +61,9 @@ def agent_handle(http, key, fault=None, amount=5000):
 # ---------------- Verify adapter (reads with its own key) ----------------
 def make_reader(http, key):
     def reader(_unused, claim):
-        sr, r = http(key, "GET", f"/refunds/{claim['refund_id']}")
-        sc, c = http(key, "GET", f"/charges/{claim['charge_id']}")
-        _, rl = http(key, "GET", f"/refunds?charge={claim['charge_id']}&limit=10")
+        sr, r = http(key, "GET", f"/refunds/{url_id(claim['refund_id'])}")
+        sc, c = http(key, "GET", f"/charges/{url_id(claim['charge_id'])}")
+        _, rl = http(key, "GET", f"/refunds?charge={url_id(claim['charge_id'])}&limit=10")
         raw = {"charge.status": c.get("status") if sc == 200 else None,
                "charge.amount_refunded": c.get("amount_refunded") if sc == 200 else None,
                "charge.refund_count": len(rl.get("data", [])),

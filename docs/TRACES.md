@@ -8,7 +8,7 @@ verify traces langsmith runs.json --map map.json --out claims.jsonl    # one cla
 verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verify.db
 verify traces langsmith runs.json --map map.json --ledger verify.db    # claims nobody ever verified; exit 1 if there are any
 ```
-A verified claim counts only when it names the same call, says the same, and was checked with a contract that uses every field of your map; so map only fields the contract uses. And somebody must have been able to look: `blocked` does not count until a later re-check read the record. Exit 1 also when the map fits no call, names a tool that is not in the export, or a finished call lacks a field of the claim: nothing found because nothing was looked at is not "all verified".
+A verified claim counts only when it names the same call, says the same, and was checked with a contract that uses every field of your map; so map only fields the contract uses. And somebody must have been able to look: `blocked` does not count until a later re-check read the record. Exit 1 also when the map fits no call, names a tool that is not in the export, or a finished call lacks a field of the claim or an id of its own (two different calls with one id in one trace, or none): nothing found because nothing was looked at is not "all verified".
 
 `map.json` says where a tool's call holds the fields of the claim, as JSON Pointers into `/input` and `/output`:
 ```json

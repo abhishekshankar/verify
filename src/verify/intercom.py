@@ -11,7 +11,7 @@ Docs:
   https://developers.intercom.com/docs/references/rest-api/errors/rate-limiting
 """
 import json, os, tempfile, urllib.request, urllib.error
-from .core import Blocked, Ledger, verify
+from .core import Blocked, Ledger, url_id, verify, wait_for
 
 API_VERSION = "2.17"   # pinned; bump deliberately after reading the changelog
 
@@ -35,8 +35,7 @@ def ic_http(token):
             with urllib.request.urlopen(req, timeout=20) as r: return r.status, json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 404: return 404, {}
-            ra = e.headers.get("Retry-After")
-            raise Blocked(f"intercom HTTP {e.code}", retry_after=float(ra) if ra else None)
+            raise Blocked(f"intercom HTTP {e.code}", retry_after=wait_for(e.headers))
         except urllib.error.URLError as e:
             raise Blocked(f"intercom unreachable: {e.reason}")
     return http
@@ -44,7 +43,7 @@ def ic_http(token):
 
 def make_reader(http):
     def reader(_unused, claim):
-        st, d = http("GET", f"/conversations/{claim['conversation']}?display_as=plaintext")
+        st, d = http("GET", f"/conversations/{url_id(claim['conversation'])}?display_as=plaintext")
         parts = d.get("conversation_parts", {}).get("conversation_parts", []) if st == 200 else []
         replies = sum(1 for p in parts if p.get("part_type") == "comment"
                       and (p.get("author") or {}).get("type") in ("admin", "bot"))

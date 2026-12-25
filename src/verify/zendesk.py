@@ -11,7 +11,7 @@ If ZENDESK_VERIFY_TOKEN is missing, Verify reuses agent auth -> independence=deg
     python3 -I zendesk_demo.py --check   # offline check with a fake Zendesk
 """
 import os, sys, tempfile, json, base64, urllib.request, urllib.error
-from .core import Ledger, verify, Blocked
+from .core import Blocked, Ledger, url_id, verify
 
 CONTRACT = {
     "id": "ticket.solved.with_reply.zendesk", "version": "1.0.0", "owner": "support-ops",
@@ -58,15 +58,15 @@ def setup_tickets(http):
 # ---------------- Verify adapter ----------------
 def make_reader(http):
     def reader(_unused, claim):
-        st, t = http("GET", f"/tickets/{claim['ticket']}.json")
-        sc, c = http("GET", f"/tickets/{claim['ticket']}/comments.json")
+        st, t = http("GET", f"/tickets/{url_id(claim['ticket'])}.json")
+        sc, c = http("GET", f"/tickets/{url_id(claim['ticket'])}/comments.json")
         answer = json.dumps({"ticket": t, "comments": c}, sort_keys=True)
         t = t.get("ticket", {}) if st == 200 else {}
         submitter = t.get("requester_id")
         told = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != submitter] if sc == 200 else []
         more = sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))
         raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"), "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
-               **({"ticket.public_agent_replies": len(told)} if sc == 200 or st != 200 else {}),   # comments nobody could read are not "none"
+               **({} if more or (sc != 200 and st == 200) else {"ticket.public_agent_replies": len(told)}),   # comments nobody could read, or not all of them, are not "none"
                **({} if more or (sc != 200 and st == 200) else {"ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told; on a later page it is not read, and a check on it blocks
         return raw, answer
     return reader

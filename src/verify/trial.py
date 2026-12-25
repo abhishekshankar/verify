@@ -7,7 +7,7 @@
 And advice(): what to look at after a verdict that is not a pass.
 """
 import json, re
-from .core import Blocked, Ledger, _number, _time, checks, claim_fields, claimed, judge, read_and_judge, subject_field
+from .core import OPS, Blocked, Ledger, _number, _time, checks, claim_fields, claimed, judge, read_and_judge, subject_field
 from .after import interval
 
 OWN_WORD = {"success", "succeeded", "ok", "done", "completed", "complete", "verified", "status", "result", "agent_says", "passed"}
@@ -35,8 +35,7 @@ def lint(contract):
         if all(map(_weak, [*always, *s["checks"]])): out.append((True, f"any_of {s['name']}: does not say what the record must hold, only that something is there or is not: an empty or wrong record passes"))
     optional = set(contract.get("source", {}).get("optional", []))
     for where, c in checks(contract):
-        quiet = c["op"] in ("absent", "ne") if not where.startswith("forbidden") else c["op"] not in ("absent", "ne")
-        if c["path"] in optional and quiet: out.append((True, f"{where}: {c['path']} is optional, so this is fine too when the API stops sending the field"))
+        if c["path"] in optional and bool(OPS[c["op"]](None, c.get("value"))) is (not where.startswith("forbidden")): out.append((True, f"{where}: {c['path']} is optional, so this is fine too when the API stops sending the field"))
     if contract["max_attempts"] == 1: out.append((False, "max_attempts is 1: a record that shows up a little late is called not_observed"))
     if not contract.get("forbidden"): out.append((False, "nothing is forbidden: doing it twice, or doing too much, is not noticed"))
     if "stable_for_s" not in contract: out.append((False, "no stable_for_s: whether the effect lasts is not asked"))

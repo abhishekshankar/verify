@@ -6,11 +6,18 @@
 
 And advice(): what to look at after a verdict that is not a pass.
 """
-import json
+import json, re
 from .core import Blocked, Ledger, _number, _time, checks, claim_fields, claimed, judge, read_and_judge, subject_field
 from .after import interval
 
 OWN_WORD = {"success", "succeeded", "ok", "done", "completed", "complete", "verified", "status", "result", "agent_says", "passed"}
+
+
+def _weak(c):
+    """Fits nearly any record that has something in the field."""
+    if c["op"] in ("exists", "absent"): return True
+    if c["op"] == "ne": return c.get("value") is None
+    return c["op"] == "matches" and all(re.search(c["value"], x) for x in ("~", "\u2603 0"))
 
 
 def lint(contract):
@@ -21,7 +28,10 @@ def lint(contract):
     for where, c in shown:
         own = sorted(n for n in claimed(c.get("value")) if n.lower() in OWN_WORD)
         if own: out.append((True, f"{where}: compares the record with {{{own[0]}}}, the actor's own word about how it went. Write the value that is wanted"))
-    if all(c["op"] in ("exists", "absent") for _, c in shown): out.append((True, "every postcondition only asks whether something is there, not what it holds: an empty or wrong record passes"))
+    always = contract.get("postconditions", [])
+    if not contract.get("any_of") and all(map(_weak, always)): out.append((True, "every postcondition only asks whether something is there, not what it holds: an empty or wrong record passes"))
+    for s in contract.get("any_of", []):
+        if all(map(_weak, [*always, *s["checks"]])): out.append((True, f"any_of {s['name']}: only asks whether something is there, not what it holds: an empty or wrong record passes"))
     optional = set(contract.get("source", {}).get("optional", []))
     for where, c in checks(contract):
         quiet = c["op"] in ("absent", "ne") if not where.startswith("forbidden") else c["op"] not in ("absent", "ne")
@@ -47,8 +57,15 @@ def _variants(v):
     return out + [("renamed customer", x) for x in {v + " (other)", v[::-1] or "x"} - {v}]
 
 
+def _example(h, name):
+    if not isinstance(h, dict) or not isinstance(h.get("claim"), dict) or not isinstance(h.get("fields"), dict): raise ValueError(f"{name}: needs claim and fields, each an object")
+
+
 def try_out(contract, claim, fields):
     """The holdout script for a contract. Raises ValueError when the example itself does not pass."""
+    _example({"claim": claim, "fields": fields}, "the example")
+    missing = sorted(k for k in claim_fields(contract) if claim.get(k) is None)
+    if missing: raise ValueError(f"the example's claim is missing {', '.join(missing)}")
     try: base = judge(contract, fields, claim)
     except Blocked as e: base = {"verdict": "blocked", "reasons": [str(e)]}
     if base["verdict"] != "pass": raise ValueError(f"start from an example that passes; this one is {base['verdict']}: {'; '.join(base['reasons'])}")
@@ -86,6 +103,7 @@ def backtest(contract, history):
     counts, findings, wrong = {}, [], {"passed_but_bad": [], "refused_but_good": []}
     need, judged = claim_fields(contract), [0, 0]
     for n, h in enumerate(history, 1):
+        _example(h, f"line {n}")
         source = h.get("source") or f"line {n}"
         if h.get("truth") not in (None, "good", "bad"): raise ValueError(f"{source}: truth must be good or bad")
         missing = sorted(k for k in need if h["claim"].get(k) is None)

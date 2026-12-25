@@ -10,7 +10,7 @@ A contract says what "done" means **before** the action runs. Verify rejects a b
 | `target_system` | yes | `stripe`, `zendesk`, `hubspot`, `intercom`, `shopify`; `rest` or `sql` with a `source`; or your own name when you pass your own reader. |
 | `source` | with `rest` or `sql` | Where and how to read: see `ADAPTERS.md`. `subject_present` is then required too. |
 | `subject_ref` | yes | Template for the record being checked, filled from the claim: `refund:{refund_id}`. |
-| `subject_present` | no | Field that is truthy only when the record exists. Missing → `not_observed`. Default `refund.amount`. |
+| `subject_present` | no | Field that is truthy only when the record exists. Empty → `not_observed`. Default `refund.amount`. A reader that returns fields, but not this one, gives `blocked`. |
 | `preconditions` | no | Checks that must hold for the action to make sense. Any false → `inapplicable`. |
 | `postconditions` | yes, or `any_of` | Checks that must all hold for `pass`. |
 | `any_of` | no | The valid end states, when there is more than one: `[{"name": "refunded", "checks": [...]}, {"name": "credited", "checks": [...]}]`. All checks of one state must hold; the verdict says which state it was. |
@@ -23,7 +23,7 @@ A contract says what "done" means **before** the action runs. Verify rejects a b
 | `max_attempts` | yes | Readbacks before giving up on `not_observed` or `blocked`. |
 | `scope` | yes | Every field the reader may return. Each check's `path` must be in scope. |
 
-A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value` in braces is taken from the claim, also inside a list or an object. A check may carry a `target`, one of `extraction`, `structure`, `reproduction`, `authorised_action`, `task_completion`; `verify report` scores each target on its own. Whether the effect lasts (`durable_effect`) is scored from re-checks, so no check can claim it. Free text goes in `description` or `notes`; any other unknown field is refused, because a misspelled `pii_fields` would hide nothing.
+A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value` in braces is taken from the claim, also inside a list or an object. A check may carry a `target`, one of `extraction`, `structure`, `reproduction`, `authorised_action`, `task_completion`; `verify report` scores each target on its own and says how many runs gave no score, because the record was missing or could not be read. Checks inside `any_of` and `attribution` cannot carry one. Whether the effect lasts (`durable_effect`) is scored from re-checks, so no check can claim it. Free text goes in `description` or `notes`; any other unknown field is refused, because a misspelled `pii_fields` would hide nothing.
 
 | `op` | True when |
 |---|---|
@@ -40,7 +40,7 @@ A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value`
 3. The subject is absent → `not_observed` (retried up to `max_attempts`).
 4. A forbidden check is true, a postcondition is false, or no end state holds completely → `fail`.
 5. Otherwise → `pass`.
-A readback that can't happen raises `Blocked` → `blocked`, retried with backoff. So does a check on a field the reader did not return: "must not be there" is not shown by not looking.
+A readback that can't happen raises `Blocked` → `blocked`, retried with backoff. A connection that breaks off, and an answer that is not JSON, count as that too. So does a check on a field the reader did not return: "must not be there" is not shown by not looking.
 
 ## After the verdict
 A verdict is never edited. `verify recheck verify.db` reads the same records again, with the contract as it was stored, and adds an event:
@@ -55,7 +55,7 @@ A verdict is never edited. `verify recheck verify.db` reads the same records aga
 | `correction` | the answer changed because the earlier observation was wrong, and you say so: `--run ID --correction "why"` |
 | `recheck_blocked` | the record could not be read; what held before still holds, unconfirmed |
 
-Preconditions are about the moment of the action, so they are not asked again once a readback has seen them hold. After an outage or a missing record nobody has asked them yet, so the re-check does. When two re-checks of one run overlap, the one that finishes second reads again. The exit code is 1 when a pass, first or later, no longer holds or could not be read; a run whose system cannot be read from here is reported as `not_read` and the others go on. Run it from cron with `--days 30`, or with `--due` for contracts with `stable_for_s`: only the runs whose time has come.
+Preconditions are about the moment of the action, so they are not asked again once a readback has seen all of them hold, whatever its verdict was. Until then every look asks them. When two re-checks of one run overlap, the one that finishes second reads again. The exit code is 1 when a pass, first or later, no longer holds or could not be read; a run whose system cannot be read from here is reported as `not_read` and the others go on. Run it from cron with `--days 30`, or with `--due` for contracts with `stable_for_s`: only the runs whose time has come.
 
 ## What ties the record to the action
 A refund may be there because the agent made it, or because a person did. `attribution` records which; it never changes the verdict.
@@ -67,10 +67,10 @@ A refund may be there because the agent made it, or because a person did. `attri
 | `temporal` | only that it happened soon after | uses `within` |
 
 ## How independent was the check?
-`independence` is `full` unless one of these is known: the reading credential is also set as the agent's (`STRIPE_AGENT_KEY` equal to `STRIPE_VERIFY_KEY`), or the contract was first stored after the claim's `acted_at`. An `acted_at` that nobody can place (no time zone, not a time, still to come) counts as after. Store it before the action with `verify register contract.json`. A contract used for the first time on old claims is therefore `degraded`: it could have been written to fit. `acted_at` is the actor's own word, and no variable for the agent's key does not prove that the agent has another one.
+`independence` is `full` unless one of these is known: the reading credential is also set as the agent's (`STRIPE_AGENT_KEY` equal to `STRIPE_VERIFY_KEY`), or the contract was first stored after the claim's `acted_at`. A re-check with the agent's credential makes the run `degraded` too: what holds now rests on it. An `acted_at` that nobody can place (no time zone, not a time, still to come) counts as after. Store it before the action with `verify register contract.json`. A contract used for the first time on old claims is therefore `degraded`: it could have been written to fit. `acted_at` is the actor's own word, and no variable for the agent's key does not prove that the agent has another one.
 
 ## Is the contract any good?
-- `verify lint contract.json`: can it pass without evidence? Exit 1 when it compares with the actor's own `{status}`, only asks whether something `exists`, or leans on an optional field that may silently go away.
+- `verify lint contract.json`: can it pass without evidence? Exit 1 when it compares with the actor's own `{status}`, only asks whether something is there (`exists`, `ne null`, a pattern that fits anything), also in one of several end states, or leans on an optional field that may silently go away.
 - `verify try contract.json --example example.json` (`{"claim": {...}, "fields": {...}}`) or `--ledger verify.db`: takes a readback that passes and changes it: another amount, a missing attachment, a renamed customer, a withdrawn approval, a claim that is not true, a record that shows up late. It lists what still passes, the fields nothing depends on, and what is claimed and never checked. Exit 1 when a whole kind of change goes unnoticed. A change of the provider's API is not tried: the `rest` reader blocks on a field that is gone.
 - `verify backtest contract.json history.jsonl`: what it would have said about past cases, one `{"claim", "fields", "source", "truth"}` per line. `fields` is what the system showed at the time; `truth` (`good` or `bad`) is a person's word and optional. False passes and false refusals are listed apart. Exit 1 on a false pass.
 

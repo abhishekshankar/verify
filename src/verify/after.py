@@ -14,7 +14,7 @@ What holds now is worked out from these events.
 """
 import json, math
 from datetime import datetime, timedelta, timezone
-from .core import read_and_judge
+from .core import checks, read_and_judge, shared_credential
 
 CHANGES = ("reconfirmed", "late_arrival", "reversal", "restored", "changed", "correction")
 
@@ -39,24 +39,29 @@ def standing(ledger, run_ids=None):
     for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
         contract, now, since, last, why, history, blocked, acks, final, state = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None
+        attribution, held_before = None, False
         for type_, at, p in events.get(run_id, []):
-            if type_ == "verdict_final": since, final, state = at, p, p.get("end_state")
+            held_before = held_before or p.get("preconditions_held", False)
+            if type_ == "verdict_final": since, final, state, attribution = at, p, p.get("end_state"), p.get("attribution")
             elif type_ == "human_ack": acks.append({"at": at, **p})
             elif type_ == "recheck_blocked": blocked = at
             else:
-                if p["now"] != now or type_ == "changed": since = at      # in another end state the time starts again
-                now, last, why, blocked, state = p["now"], at, p["reasons"], None, p.get("end_state")
+                if p["now"] != now or p.get("end_state") != state: since = at   # in another end state the time starts again, whatever the event is called
+                now, last, why, blocked, state, level = p["now"], at, p["reasons"], None, p.get("end_state"), p["level"]
+                if p.get("independence") == "degraded": independence = "degraded"   # what holds now rests on this look too
+                if "attribution" in p and (type_ != "reconfirmed" or attribution is None): attribution = p["attribution"]
                 history.append({"type": type_, "at": at, "was": p["was"], "now": p["now"], **({"correction": p["correction"]} if "correction" in p else {})})
         ever = "pass" in (verdict, *(h["now"] for h in history))    # also one that only a re-check saw
         stable = contract.get("stable_for_s")
         held = (datetime.fromisoformat(last) - datetime.fromisoformat(since)).total_seconds() if last and since else 0
         sustained = None if stable is None else now == "pass" and held >= stable
         out.append({"run_id": run_id, "contract": cid, "version": version, "subject": subject, "actor": actor, "started_at": started, "independence": independence,
-                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else level if now == verdict else {"pass": "L2", "fail": "L2", "not_observed": "L1"}.get(now, "L0"),
+                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else level,
                     "now": now, "holds": now == "pass", "suspended": ever and now != "pass", "reasons": why, "sustained": sustained,
                     "sustained_due": (datetime.fromisoformat(since) + timedelta(seconds=stable)).isoformat() if stable is not None and now == "pass" and not sustained else None,
                     "last_recheck_at": last, "recheck_blocked_at": blocked, "changes": [h for h in history if h["type"] != "reconfirmed"], "rechecks": len(history), "history": history,
-                    "end_state": state, "attribution": final.get("attribution"), "contract_before_action": final.get("contract_before_action"), "targets": final.get("targets", {}), "acks": acks})
+                    "end_state": state, "attribution": attribution, "contract_before_action": final.get("contract_before_action"), "preconditions_held": held_before, "targets": final.get("targets", {}),
+                    "not_scored": sorted({c["target"] for _, c in checks(contract) if "target" in c} - set(final.get("targets", {}))), "acks": acks})
     return out
 
 
@@ -71,7 +76,7 @@ def _kind(earlier, was, now, moved):
     if now == was: return "changed" if moved else "reconfirmed"
     if now == "pass": return "restored" if "pass" in earlier else "late_arrival"
     if was == "pass": return "reversal"
-    return "late_arrival" if was in ("not_observed", "blocked") and now != "not_observed" else "changed"
+    return "late_arrival" if was in ("not_observed", "blocked") and now != "not_observed" and not {"pass", "fail"} & earlier else "changed"
 
 
 def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None):
@@ -84,14 +89,15 @@ def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None
         if was == "inapplicable": raise ValueError(f"run {run_id} was inapplicable: the action should not have run, so there is no effect to look for again")
         earlier = {before[0]["verdict"], *(x for h in history for x in (h["was"], h["now"]))}
         claim = ledger.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'action_claimed' ORDER BY seq LIMIT 1", (run_id,)).fetchone()[0]
-        # pass and fail are only said once the preconditions held; after an outage or a missing record nobody has asked them yet
-        r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), json.loads(stored[0]), reader, again=True, pre_held=bool(earlier & {"pass", "fail"}), raw_dir=raw_dir)
+        contract = json.loads(stored[0])
+        r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), contract, reader, again=True, pre_held=before[0]["preconditions_held"], raw_dir=raw_dir)
         now = r["verdict"]
-        if now == "blocked": kind, event = "recheck_blocked", {"was": was, "reasons": r["reasons"]}
+        said = {k: r[k] for k in ("end_state", "attribution", "preconditions_held") if k in r}
+        if now == "blocked": kind, event = "recheck_blocked", {"was": was, "reasons": r["reasons"], **said}
         else:
             kind = _kind(earlier, was, now, now == "pass" and r.get("end_state") != before[0]["end_state"])
             if correction and kind != "reconfirmed": kind = "correction"
-            event = {"was": was, "now": now, "reasons": r["reasons"], **({"end_state": r["end_state"]} if "end_state" in r else {}), **({"correction": correction} if correction else {})}
+            event = {"was": was, "now": now, "level": r["level"], "reasons": r["reasons"], **said, **({"independence": "degraded"} if shared_credential(contract) else {}), **({"correction": correction} if correction else {})}
         own = ledger._begin_writer()                             # nobody else writes from here on
         try:
             if len(standing(ledger, {run_id})[0]["history"]) == len(history):
@@ -124,6 +130,7 @@ def report(ledger):
         for name, (k, n) in r["targets"].items():
             t = targets.setdefault(name, [0, 0]); t[0] += k; t[1] += n
     known = [r for r in timed if r["sustained"] or r["suspended"]]       # those still inside their window say nothing yet
+    blank = [name for r in rows for name in r["not_scored"]]            # a missing record or an outage gives no score: say how many
     if known: targets["durable_effect"] = [sum(map(bool, (r["sustained"] for r in known))), len(known)]
     contracts = {}
     for r in rows:
@@ -136,4 +143,4 @@ def report(ledger):
             "independence_degraded": sum(r["independence"] != "full" for r in rows),
             "attribution": {m: share(sum(r["attribution"]["shown"] for r in g), len(g)) for m in ("causal", "contractual", "temporal")
                             if (g := [r for r in rows if r["attribution"] and r["attribution"]["method"] == m])},
-            "targets": {k: share(*v) for k, v in sorted(targets.items())}, "contracts": contracts}
+            "targets": {k: {**share(*targets.get(k, (0, 0))), "not_scored": blank.count(k)} for k in sorted({*targets, *blank})}, "contracts": contracts}

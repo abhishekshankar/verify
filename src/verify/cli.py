@@ -23,7 +23,7 @@ import json, os, sys
 from datetime import datetime, timedelta, timezone
 from . import after, contract, hubspot, intercom, local, rest, shopify, sql, stripe, traces, trial, zendesk
 from . import __version__
-from .core import BadClaim, Ledger, register, run, verify_export
+from .core import BadClaim, Ledger, actor_of, register, run, verify_export
 
 
 def reader_for(c):
@@ -57,7 +57,7 @@ def reader_for(c):
 def check(contract_path, claim_path, ledger_path="verify.db", raw_dir=None):
     c = contract.load(contract_path)
     with open(claim_path) as f: claim = json.load(f)
-    try: r = run(Ledger(ledger_path), None, claim, c, reader_for(c), claim.get("actor", "unknown"), raw_dir=raw_dir)
+    try: r = run(Ledger(ledger_path), None, claim, c, reader_for(c), actor_of(claim), raw_dir=raw_dir)
     except BadClaim as e: print(f"error: {e}", file=sys.stderr); return 2
     nxt = trial.advice(c, r["verdict"])
     print(json.dumps({**r, "ledger": ledger_path, **({"next": nxt} if nxt else {})}, indent=1))
@@ -71,8 +71,11 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
     with open(claims_path) as f:
         for n, line in enumerate(f, 1):
             if not line.strip(): continue
-            claim = json.loads(line)
-            try: r = run(led, None, claim, c, reader, claim.get("actor", "unknown"), raw_dir=raw_dir)
+            try:
+                try: claim = json.loads(line)
+                except (ValueError, RecursionError): raise BadClaim("not JSON")
+                if not isinstance(claim, dict): raise BadClaim("a claim is a JSON object")
+                r = run(led, None, claim, c, reader, actor_of(claim), raw_dir=raw_dir)
             except BadClaim as e: r = {"run_id": None, "verdict": "bad_claim", "level": "-", "reasons": [str(e)]}
             run_id, v, level, reasons = (r[k] for k in ("run_id", "verdict", "level", "reasons"))
             counts[v] = counts.get(v, 0) + 1
@@ -90,7 +93,7 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
         if unknown: print(f"error: no run to look at again: {', '.join(sorted(unknown))}", file=sys.stderr); return 2
         rows = [r for r in rows if r["run_id"] in run_ids]
     if days is not None:
-        since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        since = (datetime.now(timezone.utc) - timedelta(days=min(days, 36500))).isoformat()
         rows = [r for r in rows if r["started_at"] >= since]
     if only_due:
         wanted = set(after.due(led)); rows = [r for r in rows if r["run_id"] in wanted]
@@ -111,8 +114,10 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
 def try_contract(contract_path, example=None, ledger_path=None, run_id=None):
     c = contract.load(contract_path)
     if example:
-        with open(example) as f: e = json.load(f)
-        claim, fields = e["claim"], e["fields"]
+        try:
+            with open(example, encoding="utf-8") as f: e = json.load(f)
+        except ValueError as x: print(f"error: {example}: not JSON ({x})", file=sys.stderr); return 2
+        claim, fields = (e.get("claim"), e.get("fields")) if isinstance(e, dict) else (None, None)
     else:
         led = Ledger(ledger_path)
         rows = [r for r in after.standing(led, {run_id} if run_id else None) if r["verdict"] == "pass" and (r["contract"], r["version"]) == (c["id"], c["version"])]
@@ -129,7 +134,8 @@ def try_contract(contract_path, example=None, ledger_path=None, run_id=None):
 
 
 def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
-    calls = traces.load(fmt, path)
+    try: calls = traces.load(fmt, path)
+    except (ValueError, RecursionError) as e: print(f"error: {path}: {e}", file=sys.stderr); return 2
     if not map_path:
         tools = {}
         for c in calls: t = tools.setdefault(c["tool"], {"calls": 0, "errors": 0}); t["calls"] += 1; t["errors"] += c["state"] == "error"
@@ -139,16 +145,20 @@ def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
     with open(map_path) as f: mapping = json.load(f)
     try: found, left = traces.claims(calls, mapping, fmt)
     except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
+    unknown = sorted({m["tool"] for m in (mapping if isinstance(mapping, list) else [mapping])} - {c["tool"] for c in calls})
+    if unknown: print(f"# no call of {', '.join(unknown)} in this export: is the name right?", file=sys.stderr)
+    mapped = len(found)
     if ledger_path:
         found = traces.never_verified(Ledger(ledger_path), found)
-        print(f"# {len(found)} claims have no verdict in {ledger_path}", file=sys.stderr)
+        print(f"# {len(found)} of {mapped} claims were never looked at, as far as {ledger_path} knows", file=sys.stderr)
     lines = "".join(json.dumps(c) + "\n" for c in found)
     if out:
         with open(out, "x", encoding="utf-8") as f: f.write(lines)
     else: sys.stdout.write(lines)
     for x in left: print(f"# left out {x['id']}: {x['why']}", file=sys.stderr)
-    print(f"# {len(calls)} tool calls, {len(found)} claims, {len(left)} left out", file=sys.stderr)
-    return 1 if ledger_path and found or not calls else 0
+    print(f"# {len(calls)} tool calls, {mapped} claims, {len(left)} left out", file=sys.stderr)
+    # nothing found because nothing was looked at is not "all verified"
+    return 1 if not mapped or unknown or (ledger_path and (found or any(x["claimed"] for x in left))) else 0
 
 
 CLAIMS = {"stripe": {"actor": "support-agent", "charge_id": "ch_...", "refund_id": "re_...", "amount": 5000},
@@ -232,8 +242,9 @@ def later(a):
         return try_contract(first, o.get("example"), o.get("ledger"), o["run"][0] if "run" in o else None)
     if name == "backtest":
         c = contract.load(first)
-        with open(more[0], encoding="utf-8") as f: history = [json.loads(line) for line in f if line.strip()]
-        try: r = trial.backtest(c, history)
+        try:
+            with open(more[0], encoding="utf-8") as f: history = [json.loads(line) for line in f if line.strip()]
+            r = trial.backtest(c, history)
         except ValueError as e: print(f"error: {e}", file=sys.stderr); return 2
         print(json.dumps(r, indent=1))
         return 1 if not history or (r["against_people"] or {}).get("passed_but_bad") else 0

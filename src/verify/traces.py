@@ -11,6 +11,7 @@ or from Phoenix's REST API, the OpenAI Agents SDK's span export, Temporal's hist
 """
 import base64, hashlib, json, re
 from datetime import datetime, timezone
+from .after import CHANGES
 from .rest import ABSENT, point
 
 
@@ -26,7 +27,7 @@ def _json(v):
     """A text that holds a JSON object or list, as that. "7e12" stays the text it is: it may be an id."""
     if not isinstance(v, str) or v.strip()[:1] not in ("{", "["): return v
     try: return json.loads(v)
-    except ValueError: return v
+    except (ValueError, RecursionError): return v
 
 def _when(v, unit=1, utc=False):
     """Seconds (or a finer unit) since 1970, or an ISO text, as an ISO text down to microseconds. utc: the format says that a
@@ -65,11 +66,11 @@ def braintrust(doc):
     return out
 
 def _otlp_value(v):
-    for k, x in v.items():
+    for k, x in _dict(v).items():
         if k in ("stringValue", "boolValue", "doubleValue"): return x
         if k == "intValue": return int(x)
-        if k == "arrayValue": return [_otlp_value(y) for y in x.get("values", [])]
-        if k == "kvlistValue": return {y["key"]: _otlp_value(y["value"]) for y in x.get("values", [])}
+        if k == "arrayValue": return [_otlp_value(y) for y in _dict(x).get("values") or []]
+        if k == "kvlistValue": return {y.get("key"): _otlp_value(y.get("value")) for y in _dict(x).get("values") or []}
 
 def _flat(a, prefix=""):
     """{"tool": {"name": "x"}} and {"tool.name": "x"} are the same attributes."""
@@ -81,8 +82,8 @@ def openinference(doc):
     out = []
     for r in _list(doc, "data", "spans", "resourceSpans"):
         if "scopeSpans" in r:                                    # OTLP JSON
-            for s in (s for scope in r["scopeSpans"] for s in scope.get("spans", [])):
-                a = {x["key"]: _otlp_value(x.get("value", {})) for x in s.get("attributes", [])}
+            for s in (s for scope in r["scopeSpans"] or [] for s in _dict(scope).get("spans") or []):
+                a = {x.get("key"): _otlp_value(x.get("value")) for x in s.get("attributes") or []}
                 bad = _dict(s.get("status")).get("code") in (2, "STATUS_CODE_ERROR")
                 if a.get("openinference.span.kind") == "TOOL":
                     out.append(_call(s, s.get("spanId"), s.get("traceId"), a.get("tool.name") or s.get("name"), _json(a.get("input.value")), _json(a.get("output.value")),
@@ -113,7 +114,7 @@ def _payloads(p):
             v = base64.b64decode(v or "").decode()
             n = json.loads(v)                                    # a payload is JSON, also when it is one number or text
             v = v if isinstance(n, float) and n in (float("inf"), float("-inf")) else n
-        except (TypeError, ValueError): pass
+        except (TypeError, ValueError, RecursionError): pass
         out.append(v)
     return out[0] if len(out) == 1 else out or None
 
@@ -127,8 +128,10 @@ def temporal(doc):
         for kind in ("Completed", "Failed", "TimedOut", "Canceled"):
             a = _dict(e.get(f"activityTask{kind}EventAttributes"))
             if a: ends[str(a.get("scheduledEventId"))] = (kind, a, e)
-    first = next((_dict(e["workflowExecutionStartedEventAttributes"]) for e in events if "workflowExecutionStartedEventAttributes" in e), {})
-    trace = first.get("workflowId") or first.get("firstExecutionRunId") or first.get("originalExecutionRunId")
+    start = next((e for e in events if e.get("workflowExecutionStartedEventAttributes")), {})
+    first = _dict(start.get("workflowExecutionStartedEventAttributes"))
+    # a workflow id is used again and again: only with the run it names one execution
+    trace = "/".join(str(x) for x in (first.get("workflowId"), first.get("originalExecutionRunId") or first.get("firstExecutionRunId") or _when(start.get("eventTime"))) if x)
     for e in events:
         a = _dict(e.get("activityTaskScheduledEventAttributes"))
         if not a: continue
@@ -196,17 +199,18 @@ def claims(calls, mapping, system):
             if c["tool"] != m["tool"]: continue
             values = {k: point(c, p) for k, p in m["claim"].items()}
             gone = [k for k, v in values.items() if v is ABSENT or v is None or isinstance(v, (dict, list))]
-            if c["state"] == "error": left.append({"id": c["id"], "why": "the tool itself reported an error, so nothing was claimed"})
-            elif gone: left.append({"id": c["id"], "why": f"no single value for {', '.join(gone)}"})
-            else: out.append({"actor": m.get("actor", "unknown"), **values, **({"acted_at": c["ended_at"]} if c["ended_at"] and "acted_at" not in values else {}), "trace": {"system": system, "id": c["id"], "trace": c["trace"], "sha256": c["sha256"]}})
+            if c["state"] == "error": left.append({"id": c["id"], "claimed": False, "why": "the tool itself reported an error, so nothing was claimed"})
+            elif gone: left.append({"id": c["id"], "claimed": c["state"] == "done", "why": f"no single value for {', '.join(gone)}"})
+            else: out.append({"actor": m.get("actor", "unknown"), **values, **({} if "acted_at" in values else {"acted_at": c["ended_at"] or c["started_at"] or "not recorded"}), "trace": {"system": system, "id": c["id"], "trace": c["trace"], "sha256": c["sha256"]}})
     return out, left
 
 
 def never_verified(ledger, found):
-    """Claims without a verdict in this ledger: "completed", and nobody looked. A verified claim counts only when it is about
-    the same call and says the same: the trace in it is the actor's word."""
+    """Claims nobody has looked at in this ledger: "completed", and no verdict, or only "blocked" and no later look either. A
+    verified claim counts only when it is about the same call and says the same: the trace in it is the actor's word."""
     seen = {}
-    for (p,) in ledger.db.execute("SELECT e.payload_json FROM event e JOIN verdict v ON v.run_id = e.run_id WHERE e.type = 'action_claimed'"):
+    for (p,) in ledger.db.execute(f"""SELECT e.payload_json FROM event e JOIN verdict v ON v.run_id = e.run_id WHERE e.type = 'action_claimed'
+                                      AND (v.verdict != 'blocked' OR EXISTS (SELECT 1 FROM event x WHERE x.run_id = e.run_id AND x.type IN ({','.join('?' * len(CHANGES))})))""", CHANGES):
         c = json.loads(p); t = _dict(c.get("trace")); key = tuple(t.get(k) for k in ("system", "trace", "id"))
         if all(isinstance(k, str) for k in key): seen.setdefault(key, []).append(c)
     def same(a, b): return all(json.dumps(a.get(k)) == json.dumps(v) for k, v in b.items() if k not in ("actor", "acted_at", "trace"))

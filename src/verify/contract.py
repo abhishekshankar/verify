@@ -32,7 +32,7 @@ def _shape(c):
     errs, states, a = [], c.get("any_of", []), c.get("attribution")
     errs += [f"unknown field {k!r}: a misspelled one would be silently ignored (free text goes in description or notes)" for k in c if k not in KNOWN]
     for g in ("preconditions", "postconditions", "forbidden"):
-        if not isinstance(c.get(g, []), list) or not all(isinstance(x, dict) for x in c.get(g, [])): errs.append(f"{g} must be a list of checks")
+        if not isinstance(c.get(g, []), (list, tuple)) or not all(isinstance(x, dict) for x in c.get(g, [])): errs.append(f"{g} must be a list of checks")
     if not isinstance(states, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"] and isinstance(s.get("checks"), list)
                                                and s["checks"] and all(isinstance(x, dict) for x in s["checks"]) for s in states):
         errs.append('any_of must list the valid end states: {"name": "refunded", "checks": [...]}, each with at least one check')
@@ -63,6 +63,7 @@ def validate(c):
         if chk.get("path") not in scope: errs.append(f"{where}: path {chk.get('path')!r} not in scope")
         errs += [f"{where}: unknown field {k!r}" for k in chk if k not in CHECK_KEYS]
         if chk.get("target") == "durable_effect": errs.append(f"{where}: durable_effect is scored from re-checks, with stable_for_s: one readback cannot see that an effect lasts")
+        elif "target" in chk and where.startswith(("any_of", "attribution")): errs.append(f"{where}: a target cannot be scored here: which of several end states was meant, or who did it, is not right or wrong")
         elif "target" in chk and chk["target"] not in TARGETS: errs.append(f"{where}: target must be one of {', '.join(TARGETS)}")
     a = c.get("attribution")
     if a and a["method"] == "causal" and not any(isinstance(x.get("value"), str) and x["value"].startswith("{") and x.get("op") == "eq" for x in a["checks"]):

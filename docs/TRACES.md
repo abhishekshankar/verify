@@ -8,13 +8,13 @@ verify traces langsmith runs.json --map map.json --out claims.jsonl    # one cla
 verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verify.db
 verify traces langsmith runs.json --map map.json --ledger verify.db    # claims nobody ever verified; exit 1 if there are any
 ```
-A verified claim counts only when it names the same call and says the same.
+A verified claim counts only when it names the same call and says the same, and somebody could look: `blocked` does not count until a later re-check read the record. Exit 1 also when the map fits no call, names a tool that is not in the export, or a finished call lacks a field of the claim: nothing found because nothing was looked at is not "all verified".
 
 `map.json` says where a tool's call holds the fields of the claim, as JSON Pointers into `/input` and `/output`:
 ```json
 {"tool": "refund_charge", "actor": "support-agent", "claim": {"charge_id": "/input/charge", "refund_id": "/output/id", "amount": "/input/amount"}}
 ```
-A list of these maps several tools. A call that reported an error, or lacks a field, gives no claim; it is listed on stderr. Each claim carries the call's id and hash. The trace is the actor's own log: it says what to check and is never evidence.
+A list of these maps several tools. A call that reported an error, or lacks a field, gives no claim; it is listed on stderr. Each claim carries the call's id and hash, and `acted_at`: its end, else its start, else "not recorded", which counts as older than your contract (`independence: degraded`). The trace is the actor's own log: it says what to check and is never evidence.
 
 | Format | What to export | Calls taken |
 |---|---|---|
@@ -22,7 +22,7 @@ A list of these maps several tools. A call that reported an error, or lacks a fi
 | `braintrust` | project logs or experiment rows as JSON | `span_attributes.type` is `tool` |
 | `openinference` | OTLP JSON, or spans from Phoenix's REST API | span kind `TOOL` |
 | `openai-agents` | the spans the SDK's trace processor exports | `span_data.type` is `function` |
-| `temporal` | one workflow's history as JSON per file or per line; JSON payloads only | activities |
+| `temporal` | one execution's history as JSON per file or per line; JSON payloads only. The run id tells executions of one workflow apart | activities |
 
 One JSON document, or one object per line. The formats follow each project's documentation or source. They were tested on examples made from it and, for Temporal, on one of its own sample files; not on a customer's export. Braintrust's field names could be confirmed only in part. Try your export without `--map` first: it lists the tools it found.
 

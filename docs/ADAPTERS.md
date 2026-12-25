@@ -13,7 +13,7 @@ Try the general readers first: they need no code.
 }
 ```
 - `url`: always `https://{env:SYSTEM_VERIFY_HOST}/path`. Whoever runs Verify sets the host, never the contract or the claim. (`http://` works for `localhost` only.)
-- `{issue}` is a claim field, percent-encoded. In the path it may not hold `/`, `\` or `%`; after the `?` only letters, digits and `_ . @ + -`, and it must start with a letter, a digit or `_`, because a query can hold a language of its own (SOQL, JQL, `status:paid`, `-77`). Anything else gives `blocked`.
+- `{issue}` is a claim field, percent-encoded. In the path it may not hold `/`, `\` or `%`; after the `?` only letters, digits and `_ . @ + -`, and it must start with a letter, a digit or `_` (`=` only before the `@` of a message id), because a query can hold a language of its own (SOQL, JQL, `status:paid`, `-77`). Anything else gives `blocked`.
 - `auth`: a variable of the same system as the host: `JIRA_VERIFY_TOKEN` goes to `JIRA_VERIFY_HOST` and nowhere else. `scheme` is `Bearer` (default) or `Basic` (the variable holds `user:token`); or name a `header`, such as `X-Api-Key`, instead.
 - `fields`: every scope path with its JSON Pointer. `""` is true when there was an answer; the postconditions must check something in it. A final `#` counts a list.
 - Check the record's own id too when the API gives it (`"issue.key" eq "{issue}"`), above all when you read a list: some APIs ignore a filter they do not know and answer with other records.
@@ -50,7 +50,7 @@ def read_order(sor, claim):
     if r.status_code in (401, 403, 429, 500, 502, 503):
         raise verify.Blocked(f"HTTP {r.status_code}", retry_after=r.headers.get("Retry-After") and float(r.headers["Retry-After"]))
     if r.status_code == 404:
-        return {}, r.text                                              # subject absent -> not_observed
+        return {}, r.text                                              # nothing at all -> not_observed
     o = r.json()
     return {"order.status": o["status"], "order.total": o["total"]}, r.text
 

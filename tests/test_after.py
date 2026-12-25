@@ -281,6 +281,153 @@ class Checks(unittest.TestCase):
         self.assertTrue(contract.validate(make(postconditions=[{"path": "r.state", "op": "exists", "target": "vibes"}])))
 
 
+class WhatTheSecondReviewFound(Base):
+    PRE = [{"path": "r.state", "op": "eq", "value": "paid"}]
+    def refunded(self, **k): return make(preconditions=self.PRE, postconditions=[{"path": "r.amount", "op": "eq", "value": "{amount}"}], forbidden=[], subject_present="r.amount", **k)
+
+    def test_a_correction_to_another_end_state_starts_the_time_again(self):
+        c = make(postconditions=[], stable_for_s=1000, required_level="L4", any_of=[{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("paid", "credited")])
+        r = self.go(c); self.clock.ahead(2000); self.world.fields["r.state"] = "credited"
+        self.assertEqual(self.again(r, correction="we misread")["type"], "correction")
+        s = self.now(r); self.assertEqual((s["level"], s["sustained"], s["end_state"]), ("L2", False, "credited"))
+
+    def test_a_look_with_the_agents_credential_counts_as_one(self):
+        self.world.fields = {}; r = self.go(); self.assertEqual(self.now(r)["independence"], "full"); self.world.fields = dict(GOOD)
+        with mock.patch.dict(os.environ, {"DB_VERIFY_DSN": "x", "DB_AGENT_DSN": "x"}): self.assertEqual(self.again(r)["type"], "late_arrival")
+        self.assertEqual((self.now(r)["holds"], self.now(r)["independence"], after.report(self.led)["independence_degraded"]), (True, "degraded", 1))
+
+    def test_a_call_without_a_usable_end_is_not_newer_than_the_contract(self):
+        for end, start in ((None, "2025-01-01T00:00:00"), (1735689600000, "2025-01-01T00:00:00"), (None, None), (1735689600000, 1735689600000)):
+            old = [{**EXPORTS["langsmith"][0]["child_runs"][0], "end_time": end, "start_time": start}]
+            (c,), _ = traces.claims(traces.langsmith(old), {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}, "langsmith")
+            self.assertEqual(run(Ledger(":memory:"), None, c, make(), World())["independence"], "degraded", (end, start))
+
+    def test_preconditions_that_held_once_are_not_asked_again(self):
+        before, done = {**GOOD, "r.amount": None}, {**GOOD, "r.state": "refunded"}
+        self.world.fields = before; r = self.go(self.refunded()); self.assertEqual(r["verdict"], "not_observed")
+        self.world.fields = Blocked("down"); self.again(r)
+        self.world.fields = done; self.assertEqual((self.again(r)["type"], self.now(r)["holds"]), ("late_arrival", True))
+        answers = iter([before, done]); two = run(self.led, None, CLAIM, self.refunded(version="2", max_attempts=2), lambda *_: (next(answers), "{}")); self.assertEqual(two["verdict"], "pass")
+        # seen only by a re-check that could not say more
+        self.world.fields = Blocked("down"); r = self.go(self.refunded(version="3"))
+        self.world.fields = {**before, "r.amount": True}; self.assertEqual(self.again(r)["type"], "recheck_blocked"); self.world.fields = done; self.assertEqual(self.again(r)["now"], "pass")
+        # a precondition that could not be compared, or was not read, has not been seen to hold
+        for state in ({"r.state": 5, "r.amount": None, "r.found": True}, {"r.amount": None}):
+            c = self.refunded(version=str(state)); c["preconditions"] = [{"path": "r.state", "op": "gt", "value": "paid"}]; self.world.fields = state; r = self.go(c)
+            self.assertFalse(self.now(r)["preconditions_held"], state)
+
+    def test_scores_of_preconditions_stay(self):
+        c = self.refunded(max_attempts=2); c["preconditions"] = [{**self.PRE[0], "target": "authorised_action"}]
+        answers = iter([{**GOOD, "r.amount": None}, {**GOOD, "r.state": "refunded"}])
+        self.assertEqual(run(self.led, None, CLAIM, c, lambda *_: (next(answers), "{}"))["targets"], {"authorised_action": [1, 1]})
+
+    def test_a_source_of_somebodys_own(self):
+        for source in ({"auth": "token"}, {"dsn_env": 5}, "erp", None):
+            self.assertEqual(self.go(make(version=str(source), target_system="my_erp", source=source))["verdict"], "pass")
+
+    def test_a_connection_that_breaks_is_an_outage(self):
+        import http.client
+        for e in (TimeoutError("db.internal"), http.client.RemoteDisconnected("db.internal"), http.client.IncompleteRead(b""), json.JSONDecodeError("x", "<html>", 0)):
+            self.world.fields = e; r = self.go(); self.assertEqual(r["verdict"], "blocked"); self.assertNotIn("internal", str(r)); self.assertIn(type(e).__name__, r["reasons"][0])
+            self.assertEqual(self.again(r)["type"], "recheck_blocked")
+        self.world.fields = ZeroDivisionError()                      # a mistake in a reader stays one
+        with self.assertRaises(ZeroDivisionError): self.go()
+
+    def test_who_did_it_is_asked_of_a_late_record_too(self):
+        c = make(scope=[*make()["scope"], "r.request"], attribution=WhoDidIt.A); claim = {**CLAIM, "request": "q1"}
+        self.world.fields = {}; r = self.go(c, claim); self.assertIsNone(self.now(r)["attribution"])
+        self.world.fields = {**GOOD, "r.request": "somebody else"}; self.again(r)
+        self.assertFalse(self.now(r)["attribution"]["shown"]); self.assertEqual(after.report(self.led)["attribution"]["causal"]["of"], 1)
+        self.world.fields["r.request"] = "q1"; r = self.go(c, claim); self.world.fields["r.request"] = None; self.again(r)
+        self.assertTrue(self.now(r)["attribution"]["shown"])         # it was seen; that the mark is gone now does not undo that
+
+    def test_levels_of_a_late_pass(self):
+        for level in ("L1", "L3"):
+            self.world.fields = {}; r = self.go(make(version=level, required_level=level)); self.world.fields = dict(GOOD); self.again(r); self.assertEqual(self.now(r)["level"], level)
+
+    def test_kinds_after_a_pass(self):
+        self.assertEqual(after._kind({"pass", "not_observed"}, "not_observed", "fail", False), "changed")
+
+    def test_a_missing_record_gives_no_score_and_says_so(self):
+        c = make(postconditions=[{"path": "r.state", "op": "eq", "value": "paid", "target": "task_completion"}]); self.go(c); self.world.fields = {}
+        for _ in range(3): self.go(c)
+        t = after.report(self.led)["targets"]["task_completion"]; self.assertEqual((t["right"], t["of"], t["not_scored"]), (1, 1, 3))
+        self.led = Ledger(":memory:"); self.go(c); t = after.report(self.led)["targets"]["task_completion"]; self.assertEqual((t["of"], t["not_scored"]), (0, 1))       # also when there is no score at all
+        for more in ({"postconditions": [], "any_of": [{"name": "a", "checks": c["postconditions"]}]}, {"attribution": {**WhoDidIt.A, "checks": [{**WhoDidIt.A["checks"][0], "target": "extraction"}]}, "scope": [*make()["scope"], "r.request"]}):
+            self.assertIn("a target cannot be scored here", contract.validate(make(**more))[0])
+
+    def test_the_subject(self):
+        c = make(scope=["r.state"], postconditions=self.PRE, forbidden=[]); del c["subject_present"]
+        self.world.fields = {"r.state": "paid", "refund.amount": 4711}; self.assertEqual(self.go(c)["verdict"], "pass"); self.assertNotIn("4711", exported(self.led))
+        self.world.fields = {"r.state": "paid"}; r = self.go(c); self.assertEqual(r["verdict"], "blocked"); self.assertIn("refund.amount was not read", r["reasons"][0])
+
+    def test_tuples_as_before(self): self.assertEqual(contract.validate(make(postconditions=tuple(make()["postconditions"]), forbidden=())), [])
+
+    def test_exports_that_try_to_stop_the_audit(self):
+        deep = "[" * 100_000
+        self.assertEqual(traces._json(deep), deep); self.assertEqual(traces._payloads([{"data": base64.b64encode(deep.encode()).decode()}]), deep)
+        tool = {"key": "openinference.span.kind", "value": {"stringValue": "TOOL"}}
+        doc = {"resourceSpans": [{"scopeSpans": None}, {"scopeSpans": [None, {"spans": None}, {"spans": [{"attributes": None}, {"spanId": "a", "attributes": [tool, {"key": "x", "value": None}, {"key": "y", "value": {"arrayValue": None}}, {"key": "z", "value": {"kvlistValue": {"values": None}}}]}]}]}]}
+        self.assertEqual([c["id"] for c in traces.openinference(doc)], ["a"])
+
+    def test_two_executions_of_one_workflow(self):
+        def history(more, at=None): return {"events": [{"eventId": "1", "eventTime": at, "workflowExecutionStartedEventAttributes": {"workflowId": "t", **more}}, *EXPORTS["temporal"]["events"][1:]]}
+        for a, b in ((history({"originalExecutionRunId": "x", "firstExecutionRunId": "f"}), history({"originalExecutionRunId": "y", "firstExecutionRunId": "f"})), (history({}, "2026-01-01T00:00:00Z"), history({}, "2026-01-02T00:00:00Z"))):
+            led = Ledger(":memory:"); one, two = ([traces.claims(traces.temporal(h), {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}, "temporal")[0][0]] for h in (a, b))
+            run(led, None, one[0], make(), World()); self.assertEqual((traces.never_verified(led, one), len(traces.never_verified(led, two))), ([], 1))
+
+    def test_blocked_is_not_looked_at(self):
+        found, _ = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}, "langsmith")
+        self.world.fields = Blocked("down"); r = self.go(claim=found[0]); self.assertEqual(len(traces.never_verified(self.led, found)), 1)
+        self.again(r); self.assertEqual(len(traces.never_verified(self.led, found)), 1); self.world.fields = {}; self.again(r); self.assertEqual(traces.never_verified(self.led, found), [])
+
+    def test_weak_contracts(self):
+        def serious(**k): return [t for s, t in trial.lint(make(**k)) if s]
+        state = lambda *checks: [{"name": "a", "checks": [{"path": "r.state", **x} for x in checks]}, {"name": "b", "checks": self.PRE}]
+        for x in ({"op": "exists"}, {"op": "ne", "value": None}, {"op": "matches", "value": ".*"}, {"op": "matches", "value": "."}):
+            self.assertTrue(serious(postconditions=[{"path": "r.state", **x}]), x); self.assertTrue(serious(postconditions=[], any_of=state(x)), x); self.assertFalse(serious(any_of=state(x)), x)
+        self.assertFalse(serious(postconditions=[{"path": "r.state", "op": "matches", "value": "^paid"}])); self.assertFalse(serious(postconditions=[], any_of=state({"op": "ne", "value": "open"})))
+        for e in ({"claim": CLAIM}, {"claim": CLAIM, "fields": []}, 5, {"claim": {"id": "1"}, "fields": GOOD}):
+            if isinstance(e, dict):
+                with self.assertRaises(ValueError): trial.try_out(make(), e.get("claim"), e.get("fields"))
+            if e != {"claim": {"id": "1"}, "fields": GOOD}:
+                with self.assertRaises(ValueError): trial.backtest(make(), [e])
+
+
+class AgainstTheDocs(unittest.TestCase):
+    """What docs/CONTRACTS.md promises, written a second time as a small model, and random looks at one record compared with it."""
+    READ = {"A": {"r.found": True, "r.state": "A", "r.pre": 1}, "B": {"r.found": True, "r.state": "B", "r.pre": 1}, "fail": {"r.found": True, "r.state": "open", "r.pre": 1}, "nothing": {}, "down": Blocked("down"),
+            "A, too late": {"r.found": True, "r.state": "A", "r.pre": 0}, "missing": {"r.found": None, "r.state": None, "r.pre": 1}, "missing, too late": {"r.found": None, "r.state": None, "r.pre": 0}}
+    C = {"id": "pay", "version": "1", "owner": "o", "target_system": "x", "subject_ref": "pay:{id}", "subject_present": "r.found", "scope": ["r.found", "r.state", "r.pre"], "required_level": "L4", "settle_window_s": 0, "max_attempts": 1,
+         "preconditions": [{"path": "r.pre", "op": "eq", "value": 1}], "any_of": [{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("A", "B")]}
+
+    def model(self, seen, held):
+        if seen == "down": return "blocked", None, held
+        if seen == "nothing": return "not_observed", None, held
+        if not held and seen.endswith("too late"): return "inapplicable", None, held
+        if seen.startswith("missing"): return "not_observed", None, True
+        return ("pass", seen[0], True) if seen[0] in "AB" else ("fail", None, True)
+
+    def test_random_looks(self):
+        import random
+        for seed in range(150):
+            rnd, clock, world = random.Random(seed), Clock(), World(); stable = rnd.choice([50, 100, 300]); path = []
+            def look(): path.append(rnd.choice(list(self.READ))); world.fields = self.READ[path[-1]]; return path[-1]
+            with mock.patch("verify.core.now", clock):
+                led = Ledger(":memory:"); seen = look(); r = run(led, None, {"id": "1"}, {**self.C, "stable_for_s": stable}, world)
+                now, end, held = self.model(seen, False); first, since, last, ever = now, clock.t, None, now == "pass"; self.assertEqual(r["verdict"], now, path)
+                while now != "inapplicable" and len(path) < 9:
+                    clock.ahead(rnd.choice([10, 49, 50, 51, 100, 300])); after.recheck(led, r["run_id"], world if look() else None, correction=rnd.choice([None, None, "why"]))
+                    v, e, held = self.model(path[-1], held)
+                    if v != "blocked":
+                        if (v, e) != (now, end): since = clock.t
+                        now, end, last = v, e, clock.t; ever = ever or v == "pass"
+                    s = after.standing(led)[0]; lasted = now == "pass" and last is not None and (last - since).total_seconds() >= stable
+                    self.assertEqual((s["verdict"], s["now"], s["end_state"], s["suspended"], s["sustained"], s["level"] == "L4"), (first, now, end, ever and now != "pass", lasted, lasted), path)
+                    self.assertEqual(after.due(led, clock.t) != [], now == "pass" and not lasted and (clock.t - since).total_seconds() >= stable, path)
+                self.assertTrue(led.verify_chain())
+
+
 class WhoDidIt(Base):
     A = {"method": "causal", "checks": [{"path": "r.request", "op": "eq", "value": "{request}"}]}
     def c(self, **k): return make(scope=["r.found", "r.state", "r.amount", "r.count", "r.request", "r.at"], **k)
@@ -533,6 +680,26 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.cli("register", self.put("d.json", make()), "--ledger", self.led)[0], 2)           # same version, another body
         later = self.put("k.json", {**CLAIM, "acted_at": datetime.now(timezone.utc).isoformat()})
         self.assertEqual(json.loads(self.cli("check", self.c, later, "--ledger", self.led)[1])["independence"], "full")
+    def test_one_bad_line_does_not_stop_a_batch(self):
+        p = os.path.join(self.d, "batch.jsonl")
+        with open(p, "w") as f: f.write("\n".join([*(json.dumps({**CLAIM, "actor": a}) for a in (None, ["x"], "")), "{", "[1]", "[" * 100_000, json.dumps(CLAIM)]))
+        code, out, _ = self.cli("check-batch", self.c, p, "--ledger", self.led); self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["bad_claim"] * 6 + ["pass"]))
+        self.assertEqual(self.cli("check", self.c, self.put("a.json", {**CLAIM, "actor": None}), "--ledger", self.led)[0], 2)
+    def test_no_tracebacks(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led); self.assertEqual(self.cli("recheck", self.led, "--days", "9" * 30)[0], 0)
+        bad = os.path.join(self.d, "bad.json")
+        with open(bad, "w") as f: f.write("{")
+        for a in (("try", self.c, "--example", bad), ("try", self.c, "--example", self.put("e1.json", {"claim": CLAIM})), ("try", self.c, "--example", self.put("e2.json", [1])), ("backtest", self.c, bad), ("backtest", self.c, self.put("e3.jsonl", [{"claim": CLAIM}], True)),
+                  ("traces", "langsmith", bad), ("traces", "temporal", self.put("two.json", EXPORTS["temporal"]["events"] * 2))): self.assertEqual(self.cli(*a)[0], 2, a)
+    def test_a_map_that_fits_nothing_is_not_all_verified(self):
+        p = self.put("t.jsonl", EXPORTS["langsmith"], True); Ledger(self.led); right = {**MAP, "claim": {"amount": "/input/amount"}}; self.world.fields["r.amount"] = 5
+        for m in ({**right, "tool": "refnud"}, {**right, "claim": {"amount": "/input/amuont"}}, [right, {**right, "tool": "refnud"}]):
+            f = self.put("m.json", m); self.assertEqual(self.cli("traces", "langsmith", p, "--map", f)[0], 1 if m != {**right} else 0, m); self.assertEqual(self.cli("traces", "langsmith", p, "--map", f, "--ledger", self.led)[0], 1, m)
+        self.assertIn("no call of refnud", self.cli("traces", "langsmith", p, "--map", f)[2])
+        # one call was done and gave no value: nobody can say it was verified
+        half = [{**EXPORTS["langsmith"][0], "child_runs": [EXPORTS["langsmith"][0]["child_runs"][0], {**EXPORTS["langsmith"][0]["child_runs"][0], "id": "z", "outputs": {}}]}]
+        p, m, out = self.put("h.jsonl", half, True), self.put("m2.json", {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}), os.path.join(self.d, "o.jsonl")
+        self.cli("traces", "langsmith", p, "--map", m, "--out", out); self.assertEqual(self.cli("check-batch", self.c, out, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 1)
     def test_backtest_lint_try(self):
         self.assertEqual(self.cli("lint", self.c)[0], 0); self.assertEqual(self.cli("lint", self.c, self.put("w.json", make(postconditions=[{"path": "r.state", "op": "exists"}])))[0], 1)
         good = {"claim": CLAIM, "fields": GOOD}

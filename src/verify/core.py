@@ -1,5 +1,5 @@
 """Verify core: contracts -> independent readback -> 5 verdicts -> hash-chained ledger."""
-import sqlite3, json, hashlib, operator, os, re, time, uuid
+import sqlite3, json, hashlib, http.client, operator, os, re, time, uuid
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -95,6 +95,11 @@ def checks(contract):
 
 def subject_field(contract): return contract.get("subject_present", "refund.amount")
 
+def preconditions_held(contract, fields, claim):
+    """Did this readback see every precondition hold? A field nobody read, or one that cannot be compared, does not show it."""
+    try: return all(c["path"] in fields and bool(OPS[c["op"]](fields[c["path"]], resolve(c.get("value"), claim))) for c in contract["preconditions"])
+    except TypeError: return False
+
 def judge(contract, fields, claim, pre_held=False):
     """Everything one readback says: verdict, level, reasons and, when the contract asks for them, the end state that was
     reached, the attribution and a score per target. pre_held: an earlier readback saw the preconditions hold. They are about
@@ -120,6 +125,10 @@ def judge(contract, fields, claim, pre_held=False):
     if not pre_held:
         pre = [c for c, wrong in run(contract.get("preconditions", [])) if wrong]
         if pre: return result("inapplicable", "L0", [f"precondition {c['path']}={show(c, fields.get(c['path']))}" for c in pre])
+    else:
+        for c in contract.get("preconditions", []):
+            if "target" in c: s = scores.setdefault(c["target"], [0, 0]); s[0] += 1; s[1] += 1
+    if fields and subject_field(contract) not in fields: raise Blocked(f"{subject_field(contract)} was not read, so nobody knows whether the record is there (the contract's subject_present)")
     if fields.get(subject_field(contract)) in (None, False): return absent()   # also when a precondition on the record could not be asked
     if unclear: raise Blocked("; ".join(unclear))
     bad = [wrong for _, wrong in run(contract.get("forbidden", []), good=False) + run(contract.get("postconditions", [])) if wrong]
@@ -350,7 +359,7 @@ READ_KEYS = {"stripe": "STRIPE_VERIFY_KEY", "zendesk": "ZENDESK_VERIFY_TOKEN", "
 def shared_credential(contract, env=os.environ):
     """Is the reading credential also set as the agent's (STRIPE_AGENT_KEY for STRIPE_VERIFY_KEY)? Only what the environment
     shows: that no such variable is set does not prove that the agent has another credential."""
-    s = contract.get("source") if isinstance(contract.get("source"), dict) else {}   # a contract of somebody's own may say anything there
+    s = contract["source"] if contract.get("target_system") in ("rest", "sql") else {}   # a contract of somebody's own may say anything there
     own = READ_KEYS.get(contract.get("target_system")) or s.get("dsn_env") or (s.get("auth") or {}).get("env")
     return bool(own and env.get(own)) and any(k != own and k.startswith(own.split("VERIFY")[0]) and "AGENT" in k and v == env[own] for k, v in env.items())
 
@@ -366,7 +375,7 @@ def keep(folder, raw):
 def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=False, pre_held=False, raw_dir=None):
     """Read the record back, up to max_attempts times, and judge it. Every attempt is an event."""
     r, wait = {"verdict": "not_observed", "level": "L1", "reasons": []}, 0 if again else contract["settle_window_s"]
-    hidden = set(contract.get("pii_fields", []))
+    hidden, scope = set(contract.get("pii_fields", [])), contract.get("scope")
     for attempt in range(1, contract["max_attempts"] + 1):
         time.sleep(wait)
         wait = contract["settle_window_s"]
@@ -378,18 +387,31 @@ def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=Fals
             wait = min(e.retry_after if e.retry_after is not None else max(1, wait) * 2 ** attempt, 60)   # backoff, capped
             r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
             continue
+        except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as e:   # a line that breaks off, a page that is no JSON
+            why = f"no usable answer from the system of record ({type(e).__name__})"                   # the message itself can hold the host
+            ledger.event(run_id, "readback_blocked", {"error": why, "retry_after": None})
+            wait = min(max(1, wait) * 2 ** attempt, 60)
+            r = {"verdict": "blocked", "level": "L0", "reasons": [why]}
+            continue
         if raw_dir and raw: keep(raw_dir, raw)
-        fields = {k: v for k, v in fields.items() if k == subject_field(contract) or k in contract.get("scope", fields)}   # nothing the contract does not name is kept
-        ledger.event(run_id, "readback_observed", {k: "(hidden)" if k in hidden and v is not None else v for k, v in fields.items()}, evidence=raw)
+        fields = {k: v for k, v in fields.items() if scope is None or k in scope or k == subject_field(contract)}   # nothing the contract does not name is kept
+        ledger.event(run_id, "readback_observed", {k: "(hidden)" if (k in hidden or (scope is not None and k not in scope)) and v is not None else v for k, v in fields.items()}, evidence=raw)
         try: r = judge(contract, fields, claim, pre_held)
         except Blocked as e: r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
+        pre_held = pre_held or (bool(contract.get("preconditions")) and preconditions_held(contract, fields, claim))   # the action itself may change them: do not ask again
         if r["verdict"] not in ("not_observed", "blocked"): break   # retry only missing evidence
-    return r
+    return {**r, "preconditions_held": True} if pre_held and contract.get("preconditions") else r
 
 def verify(ledger, sor_path, claim, contract, reader, actor="support-agent", independence="full"):
     """Run one verification and return (run_id, verdict, level, reasons). See run() for all it found."""
     r = run(ledger, sor_path, claim, contract, reader, actor, independence)
     return r["run_id"], r["verdict"], r["level"], r["reasons"]
+
+def actor_of(claim):
+    """Who acted, as the claim says it. BadClaim when that is there and no text."""
+    a = claim.get("actor", "unknown")
+    if not isinstance(a, str) or not a: raise BadClaim("actor must be text")
+    return a
 
 def run(ledger, sor_path, claim, contract, reader, actor="support-agent", independence="full", raw_dir=None):
     """Run one verification. Returns run_id, verdict, level, reasons, independence and what judge() adds.
@@ -422,7 +444,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
         raise
     r = read_and_judge(ledger, run_id, sor_path, claim, contract, reader, raw_dir=raw_dir)
     if pinned is False or shared_credential(contract): independence = "degraded"   # whoever writes the contract after the action can write it to fit
-    said = {k: r[k] for k in ("end_state", "attribution", "targets") if k in r}
+    said = {k: r[k] for k in ("end_state", "attribution", "targets", "preconditions_held") if k in r}
     if pinned is not None: said["contract_before_action"] = pinned
     # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.
     # If a caller transaction is active at this point, a savepoint limits rollback on terminal failure.
@@ -451,5 +473,5 @@ def check(contract, claim, reader, ledger="verify.db", actor=None, independence=
         errs = _c.validate(c)
         if errs: raise ValueError("invalid contract: " + "; ".join(errs))
     led = ledger if isinstance(ledger, Ledger) else Ledger(ledger)
-    r = run(led, None, claim, c, reader, actor or claim.get("actor", "unknown"), independence, raw_dir)
+    r = run(led, None, claim, c, reader, actor or actor_of(claim), independence, raw_dir)
     return {**r, "ok": r["verdict"] == "pass"}

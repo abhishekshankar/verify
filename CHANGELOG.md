@@ -1,5 +1,17 @@
 # Changelog
-## Unreleased
+## 0.6.0 (unreleased)
+- `verify recheck`: reads the records of earlier runs again and adds `reconfirmed`, `late_arrival`, `reversal`, `correction` or `recheck_blocked` to the ledger. A verdict is never edited; `verify report` shows what holds now. In code: `verify.recheck`, `verify.standing`, `verify.report`
+- L4 (the effect lasts) needs `stable_for_s` and is reached only by a re-check that long after. **Contracts with `required_level: "L4"` and without `stable_for_s` are now refused**, and one readback no longer reports L4
+- Contracts: several valid end states (`any_of`); `attribution` (causal, contractual, temporal); a `target` per check; `pii_fields`, kept out of the ledger; ops `absent`, `in`, `matches`, `within`
+- `independence` is worked out instead of assumed: `degraded` when the agent's credential is the same one, or when the contract was first stored after the claim's `acted_at`. `verify register` stores a contract before the action
+- `verify lint`, `verify try` and `verify backtest` test a contract: can it pass without evidence, what goes wrong without it noticing, what would it have said about past cases
+- `verify traces`: claims from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK and Temporal exports; answers that look like success and are none; claims nobody ever verified
+- `verify check` suggests what to look at after a verdict that is not a pass
+- `--raw DIR` keeps a provider's whole answer. **The evidence hash is now that of the whole answer**, not of the fields taken from it, for every adapter and `rest`
+- Fields a reader returns outside the contract's scope are no longer written to the ledger
+- No record at all is `not_observed`, also when a precondition reads that record; it was `inapplicable`
+- Stripe refund contract 1.1.0: the refund must be on the claimed charge
+- Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet
 - `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
 
 ## 0.5.0 (2026-12-24)

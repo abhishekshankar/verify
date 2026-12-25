@@ -67,6 +67,20 @@ class Hosted(unittest.TestCase):
         self.assertEqual(self.call("GET", "/v1/verify-chain", key="key-acme-2")[0], 200)
         self.assertFalse(self.store.rotate_key("nobody", "x"))
 
+    def test_rechecks_are_pushed_after_the_verdict(self):
+        from verify import core, recheck, standing
+        path, fields = os.path.join(self.dir, "local.db"), {"r.state": "paid"}
+        c = {"id": "pay", "version": "1", "owner": "o", "target_system": "x", "subject_ref": "pay:{id}", "subject_present": "r.state", "required_level": "L2",
+             "postconditions": [{"path": "r.state", "op": "eq", "value": "paid"}], "settle_window_s": 0, "max_attempts": 1, "scope": ["r.state"]}
+        def reader(*_): return dict(fields), json.dumps(fields)
+        led = core.Ledger(path); r = core.run(led, None, {"id": "1"}, c, reader); push(path, self.base, "key-acme")
+        fields["r.state"] = "reversed"; self.assertEqual(recheck(led, r["run_id"], reader)["type"], "reversal")
+        self.assertGreater(push(path, self.base, "key-acme")["pushed"], 0)
+        chain = self.call("GET", "/v1/verify-chain")[1]; self.assertTrue(chain["ok"], chain)
+        self.assertEqual(chain["events"], led.db.execute("SELECT COUNT(*) FROM event").fetchone()[0])
+        self.assertIn("reversal", [e["type"] for e in self.call("GET", f"/v1/runs/{r['run_id']}")[1]["events"]])
+        self.assertTrue(standing(led)[0]["suspended"]); led.db.close()
+
     def test_tenant_isolation(self):
         e = ev("r1", "action_claimed", {"secret": 1}, "")
         self.assertEqual(self.post([e], runs=[{"run_id": "r1", "contract_id": "c", "contract_version": "1", "subject_ref": "s",

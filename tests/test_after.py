@@ -1,0 +1,431 @@
+"""0.6: what happens after the verdict, whether a contract is any good, and claims from other tools' traces. Offline."""
+import base64, contextlib, io, json, os, sys, tempfile, unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(ROOT, "src"))
+from verify import after, cli, contract, core, traces, trial
+from verify.core import Blocked, Ledger, judge, run
+
+GOOD = {"r.found": True, "r.state": "paid", "r.amount": 50, "r.count": 1}
+
+
+def make(**more):
+    c = {"id": "pay", "version": "1.0.0", "owner": "ops", "target_system": "sql", "subject_ref": "pay:{id}", "subject_present": "r.found",
+         "postconditions": [{"path": "r.state", "op": "eq", "value": "paid"}, {"path": "r.amount", "op": "eq", "value": "{amount}"}],
+         "forbidden": [{"path": "r.count", "op": "gt", "value": 1}], "required_level": "L2", "settle_window_s": 0, "max_attempts": 1,
+         "scope": ["r.found", "r.state", "r.amount", "r.count"], "source": {"dsn_env": "DB_VERIFY_DSN", "query": "SELECT * FROM pay WHERE id = :id"}}
+    c.update(more)
+    return c
+
+CLAIM = {"id": "1", "amount": 50}
+
+
+class World:
+    """A system of record that changes between readbacks."""
+    def __init__(self, fields=GOOD): self.fields, self.reads = dict(fields), 0
+    def __call__(self, _sor, _claim):
+        self.reads += 1
+        if isinstance(self.fields, Exception): raise self.fields
+        return dict(self.fields), json.dumps(self.fields, sort_keys=True)
+
+
+class Clock:
+    def __init__(self): self.t = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    def __call__(self): return self.t.isoformat()
+    def ahead(self, s): self.t += timedelta(seconds=s)
+
+
+def exported(led):
+    out = io.StringIO(); led.export(out); return out.getvalue()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        p = mock.patch("verify.core.now", self.clock); p.start(); self.addCleanup(p.stop)
+        self.led, self.world = Ledger(":memory:"), World()
+
+    def go(self, c=None, claim=CLAIM, **k): return run(self.led, None, claim, c or make(), self.world, **k)
+    def again(self, r, **k): return after.recheck(self.led, r["run_id"], self.world, **k)
+    def now(self, r): return after.standing(self.led, {r["run_id"]})[0]
+
+
+class Recheck(Base):
+    def test_reversal_suspends_and_leaves_the_verdict(self):
+        r = self.go(); before = self.led.db.execute("SELECT * FROM verdict").fetchall()
+        self.world.fields["r.state"] = "reversed"
+        got = self.again(r)
+        self.assertEqual((got["type"], got["was"], got["now"]), ("reversal", "pass", "fail"))
+        s = self.now(r)
+        self.assertEqual((s["verdict"], s["now"], s["holds"], s["suspended"]), ("pass", "fail", False, True))
+        self.assertIn("reversed", s["reasons"][0])
+        self.assertEqual(self.led.db.execute("SELECT * FROM verdict").fetchall(), before)
+        self.assertTrue(self.led.verify_chain())
+        self.world.fields["r.state"] = "paid"                       # and back again: not a late arrival, it had been there
+        self.assertEqual(self.again(r)["type"], "reversal")
+        self.assertFalse(self.now(r)["suspended"])
+
+    def test_the_record_disappears(self):
+        r = self.go(); self.world.fields = {}
+        self.assertEqual(self.again(r)["type"], "reversal"); self.assertEqual(self.now(r)["now"], "not_observed")
+
+    def test_late_arrival(self):
+        self.world.fields = {}
+        r = self.go(); self.assertEqual(r["verdict"], "not_observed")
+        self.world.fields = dict(GOOD)
+        self.assertEqual(self.again(r)["type"], "late_arrival")
+        s = self.now(r); self.assertEqual((s["verdict"], s["holds"], s["suspended"]), ("not_observed", True, False))
+        self.assertEqual(after.report(self.led)["came_late"], 1)
+
+    def test_reconfirmed_and_correction(self):
+        r = self.go(); self.assertEqual(self.again(r)["type"], "reconfirmed")
+        self.world.fields["r.amount"] = 40
+        self.assertEqual(self.again(r, correction="the export was from the wrong day")["type"], "correction")
+        self.assertEqual(self.now(r)["changes"][0]["correction"], "the export was from the wrong day")
+
+    def test_an_outage_is_not_evidence_against(self):
+        r = self.go(); self.world.fields = Blocked("down")
+        self.assertEqual(self.again(r)["type"], "recheck_blocked")
+        s = self.now(r); self.assertTrue(s["holds"]); self.assertIsNotNone(s["recheck_blocked_at"])
+        self.assertEqual(after.report(self.led)["could_not_be_read_again"], 1)
+        self.world.fields = dict(GOOD); self.again(r)
+        self.assertIsNone(self.now(r)["recheck_blocked_at"])
+
+    def test_preconditions_are_not_asked_again(self):
+        c = make(preconditions=[{"path": "r.count", "op": "eq", "value": 1}], forbidden=[])
+        r = self.go(c); self.assertEqual(r["verdict"], "pass")
+        self.world.fields["r.count"] = 2
+        self.assertEqual(self.again(r)["type"], "reconfirmed")
+
+    def test_inapplicable_is_not_looked_at_again(self):
+        r = self.go(make(preconditions=[{"path": "r.count", "op": "eq", "value": 5}])); self.assertEqual(r["verdict"], "inapplicable")
+        with self.assertRaises(ValueError): self.again(r)
+        with self.assertRaises(ValueError): after.recheck(self.led, "nobody", self.world)
+
+    def test_the_stored_contract_is_used(self):
+        r = self.go(); self.go(make(version="2.0.0", postconditions=[{"path": "r.state", "op": "eq", "value": "other"}]))
+        self.assertEqual(self.again(r)["now"], "pass")
+
+    def test_acknowledged(self):
+        r = self.go(); after.acknowledge(self.led, r["run_id"], "Ana", "called the bank")
+        self.assertEqual((self.now(r)["acks"][0]["by"], self.now(r)["now"]), ("Ana", "pass"))
+        with self.assertRaises(ValueError): after.acknowledge(self.led, "nobody", "Ana")
+
+
+class Lasting(Base):
+    C = dict(required_level="L4", stable_for_s=3600)
+
+    def test_one_readback_never_reaches_l4(self):
+        r = self.go(make(**self.C)); self.assertEqual((r["verdict"], r["level"]), ("pass", "L2"))
+        self.assertEqual(self.now(r)["sustained"], False); self.assertEqual(after.due(self.led, self.clock.t), [])
+
+    def test_sustained_after_the_window(self):
+        r = self.go(make(**self.C)); self.clock.ahead(1800); self.again(r)
+        self.assertEqual(self.now(r)["level"], "L2")
+        self.clock.ahead(1800); self.assertEqual(after.due(self.led, self.clock.t), [r["run_id"]])
+        self.again(r); s = self.now(r); self.assertEqual((s["sustained"], s["level"]), (True, "L4"))
+        self.assertEqual(after.due(self.led, self.clock.t), [])
+        self.assertEqual(after.report(self.led)["targets"]["durable_effect"]["right"], 1)
+
+    def test_a_reversal_starts_the_window_again(self):
+        r = self.go(make(**self.C)); self.clock.ahead(1800)
+        self.world.fields["r.state"] = "open"; self.again(r); self.clock.ahead(10)
+        self.world.fields["r.state"] = "paid"; self.again(r); self.clock.ahead(1800); self.again(r)
+        self.assertFalse(self.now(r)["sustained"])
+        self.clock.ahead(1800); self.again(r); self.assertTrue(self.now(r)["sustained"])
+
+    def test_waiting_ones_are_not_counted_as_wrong(self):
+        self.go(make(**self.C)); rep = after.report(self.led)
+        self.assertEqual(rep["waiting_to_be_sustained"], 1); self.assertNotIn("durable_effect", rep["targets"])
+
+
+class EndStates(unittest.TestCase):
+    C = make(postconditions=[], any_of=[{"name": "paid", "checks": [{"path": "r.state", "op": "eq", "value": "paid"}, {"path": "r.amount", "op": "eq", "value": "{amount}"}]},
+                                        {"name": "waived", "checks": [{"path": "r.state", "op": "eq", "value": "waived"}, {"path": "r.amount", "op": "eq", "value": 0}]}])
+    def test_one_whole_state(self):
+        self.assertEqual(contract.validate(self.C), [])
+        self.assertEqual(judge(self.C, GOOD, CLAIM)["end_state"], "paid")
+        self.assertEqual(judge(self.C, {**GOOD, "r.state": "waived", "r.amount": 0}, CLAIM)["end_state"], "waived")
+        r = judge(self.C, {**GOOD, "r.state": "waived"}, CLAIM)            # half of one and half of the other
+        self.assertEqual(r["verdict"], "fail"); self.assertEqual(len(r["reasons"]), 2); self.assertNotIn("end_state", r)
+    def test_what_cannot_be_compared_is_blocked_not_failed(self):
+        with self.assertRaises(Blocked): judge({**self.C, "any_of": [{"name": "a", "checks": [{"path": "r.amount", "op": "gt", "value": 5}]}]}, {**GOOD, "r.amount": "soon"}, CLAIM)
+        both = {**self.C, "any_of": [{"name": "a", "checks": [{"path": "r.state", "op": "gt", "value": 5}]}, *self.C["any_of"]]}
+        self.assertEqual(judge(both, GOOD, CLAIM)["end_state"], "paid")     # another state holds completely
+    def test_forbidden_still_counts(self): self.assertEqual(judge(self.C, {**GOOD, "r.count": 2}, CLAIM)["verdict"], "fail")
+    def test_bad_contracts(self):
+        for bad in ([{"name": "a", "checks": []}], [{"checks": [{"path": "r.state", "op": "exists"}]}], "paid", [{"name": "a", "checks": [{"path": "r.nope", "op": "exists"}]}],
+                    [{"name": "a", "checks": [{"path": "r.state", "op": "exists"}]}] * 2):
+            self.assertTrue(contract.validate({**self.C, "any_of": bad}), bad)
+        self.assertTrue(contract.validate(make(postconditions=[])))
+
+
+class Checks(unittest.TestCase):
+    def one(self, op, got, value=None): return core.OPS[op](got, value)
+    def test_new_ops(self):
+        self.assertTrue(self.one("absent", None)); self.assertFalse(self.one("absent", 0))
+        self.assertTrue(self.one("in", "a", ["b", "a"])); self.assertFalse(self.one("in", "c", ["b", "a"]))
+        self.assertTrue(self.one("matches", "INV-12", r"^INV-\d+$")); self.assertFalse(self.one("matches", None, "x"))
+        with self.assertRaises(TypeError): self.one("matches", 12, r"\d")
+        w = {"seconds": 60, "of": "2026-01-01T00:00:00Z"}
+        self.assertTrue(self.one("within", "2026-01-01T00:01:00Z", w)); self.assertTrue(self.one("within", "2025-12-31T23:59:00Z", w))
+        self.assertFalse(self.one("within", "2026-01-01T00:01:01Z", w)); self.assertFalse(self.one("within", None, w))
+        for of in (w["of"], "2026-01-01T00:00:00"):                                         # no time zone: nobody knows when that was
+            with self.assertRaises(TypeError): self.one("within", "2026-01-01T00:00:00", {"seconds": 60, "of": of})
+        self.assertTrue(self.one("in", "7", ["007", "7"]))
+        with self.assertRaises(TypeError): self.one("in", "7", ["007", "8"])                 # one number written two ways: a person has to say
+    def test_claim_values_inside_a_value(self):
+        c = make(postconditions=[{"path": "r.state", "op": "in", "value": ["{want}", "closed"]}, {"path": "r.amount", "op": "within", "value": {"seconds": 60, "of": "{acted_at}"}}])
+        claim = {"id": "1", "want": "paid", "acted_at": "2026-01-01T00:00:00Z"}
+        self.assertEqual(judge(c, {**GOOD, "r.amount": "2026-01-01T00:00:30Z"}, claim)["verdict"], "pass")
+        self.assertEqual(judge(c, {**GOOD, "r.amount": "2026-01-01T00:02:00Z"}, claim)["verdict"], "fail")
+        self.assertEqual(judge(c, {**GOOD, "r.amount": "2026-01-01T00:00:30Z", "r.state": "open"}, claim)["verdict"], "fail")
+    def test_no_record_at_all_is_missing_not_inapplicable(self):
+        self.assertEqual(judge(make(preconditions=[{"path": "r.count", "op": "eq", "value": 1}]), {}, CLAIM)["verdict"], "not_observed")
+    def test_values_are_checked(self):
+        def errs(op, v): return contract.validate(make(postconditions=[{"path": "r.state", "op": op, "value": v}]))
+        for op, v in (("in", []), ("in", "paid"), ("matches", "("), ("matches", "{pattern}"), ("matches", ""), ("within", {"seconds": -1, "of": "x"}), ("within", {"seconds": 5}), ("within", 5)): self.assertTrue(errs(op, v), (op, v))
+        for op, v in (("in", ["paid"]), ("matches", "^p"), ("within", {"seconds": 5, "of": "{at}"})): self.assertEqual(errs(op, v), [], (op, v))
+        self.assertEqual(contract.validate(make(postconditions=[{"path": "r.state", "op": "absent"}])), [])
+    def test_claim_fields_are_found_inside(self):
+        c = make(postconditions=[{"path": "r.state", "op": "in", "value": ["{a}", "x"]}, {"path": "r.state", "op": "within", "value": {"seconds": 1, "of": "{b}"}}],
+                 any_of=[{"name": "s", "checks": [{"path": "r.amount", "op": "eq", "value": "{c}"}]}], attribution={"method": "causal", "checks": [{"path": "r.amount", "op": "eq", "value": "{d}"}]})
+        self.assertEqual(core.claim_fields(c), {"id", "a", "b", "c", "d"})
+    def test_levels_and_targets(self):
+        self.assertTrue(contract.validate(make(required_level="L4"))); self.assertEqual(contract.validate(make(required_level="L4", stable_for_s=60)), [])
+        for v in (0, -1, "60", True): self.assertTrue(contract.validate(make(stable_for_s=v)), v)
+        self.assertTrue(contract.validate(make(postconditions=[{"path": "r.state", "op": "exists", "target": "vibes"}])))
+
+
+class WhoDidIt(Base):
+    A = {"method": "causal", "checks": [{"path": "r.request", "op": "eq", "value": "{request}"}]}
+    def c(self, **k): return make(scope=["r.found", "r.state", "r.amount", "r.count", "r.request", "r.at"], **k)
+    def test_shown_and_not_shown(self):
+        self.world.fields["r.request"] = "q1"
+        r = self.go(self.c(attribution=self.A), {**CLAIM, "request": "q1"}); self.assertEqual(r["attribution"], {"method": "causal", "shown": True})
+        r = self.go(self.c(attribution=self.A), {**CLAIM, "request": "q2"})
+        self.assertEqual((r["verdict"], r["attribution"]["shown"]), ("pass", False)); self.assertTrue(r["attribution"]["why"])
+        self.assertEqual(after.report(self.led)["attribution"]["causal"]["right"], 1)
+    def test_not_asked_after_a_fail(self):
+        self.world.fields["r.state"] = "open"
+        self.assertNotIn("attribution", self.go(self.c(attribution=self.A), {**CLAIM, "request": "q1"}))
+    def test_what_each_method_needs(self):
+        bad = [{"method": "causal", "checks": [{"path": "r.state", "op": "eq", "value": "paid"}]}, {"method": "temporal", "checks": [{"path": "r.at", "op": "exists"}]},
+               {"method": "luck", "checks": self.A["checks"]}, {"method": "causal", "checks": []}, {**self.A, "extra": 1}]
+        for a in bad: self.assertTrue(contract.validate(self.c(attribution=a)), a)
+        near = {"path": "r.at", "op": "within", "value": {"seconds": 60, "of": "{acted_at}"}}
+        for a in (self.A, {"method": "temporal", "checks": [near]}, {"method": "contractual", "checks": [near], "assumes": "the contract says 1 day"}): self.assertEqual(contract.validate(self.c(attribution=a)), [], a)
+
+
+class Independent(Base):
+    def test_contract_written_after_the_action(self):
+        r = self.go(claim={**CLAIM, "acted_at": "2025-12-31T00:00:00Z"}); self.assertEqual(r["independence"], "degraded")
+        self.assertEqual(self.now(r)["contract_before_action"], False)
+        self.assertIsNone(self.now(self.go(claim={**CLAIM, "acted_at": "2026-01-02T00:00:00Z"}))["contract_before_action"])       # still to come: a claim that cannot be true
+        self.clock.ahead(172800)
+        r = self.go(claim={**CLAIM, "acted_at": "2026-01-02T00:00:00Z"}); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("full", True))
+        r = self.go(); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("full", None))      # not said: listed as unknown
+    def test_shared_credential(self):
+        c = json.load(open(os.path.join(ROOT, "contracts", "refund.full.stripe.json")))
+        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "a"}), "degraded")
+        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "b"}), "full")
+        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "OTHER_AGENT_KEY": "a"}), "full")
+        self.assertEqual(cli.independence({"target_system": "rest", "source": {"auth": {"env": "GMAIL_VERIFY_TOKEN"}}}, {"GMAIL_VERIFY_TOKEN": "x", "GMAIL_AGENT_TOKEN": "x"}), "degraded")
+
+
+class Kept(Base):
+    def test_hidden_fields_stay_out_of_the_ledger(self):
+        self.world.fields.update({"r.state": "Ana Ruiz"})
+        c = make(pii_fields=["r.state"]); r = self.go(c); self.assertEqual(r["verdict"], "fail")
+        everything = exported(self.led); self.assertNotIn("Ana Ruiz", everything); self.assertIn("(hidden)", everything)
+        self.again(r); self.assertNotIn("Ana Ruiz", exported(self.led))
+        self.assertTrue(contract.validate(make(pii_fields=["r.other"])))
+    def test_only_what_the_contract_names(self):
+        self.world.fields["r.secret"] = "s3cret"; r = self.go()
+        self.assertNotIn("s3cret", exported(self.led))
+    def test_the_whole_answer_on_request(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as d:
+            raw = os.path.join(d, "raw"); r = self.go(raw_dir=raw); self.again(r, raw_dir=raw)
+            (name,) = os.listdir(raw); body = open(os.path.join(raw, name)).read()
+            self.assertEqual(json.loads(body), GOOD); self.assertEqual(name, hashlib.sha256(body.encode()).hexdigest() + ".json")
+            self.assertEqual(os.stat(os.path.join(raw, name)).st_mode & 0o77, 0)
+            self.assertIn(name[:-5], exported(self.led))
+
+
+class Report(Base):
+    def test_never_one_number(self):
+        c = make(postconditions=[{"path": "r.state", "op": "eq", "value": "paid", "target": "task_completion"}, {"path": "r.amount", "op": "eq", "value": "{amount}", "target": "extraction"}])
+        self.go(c); self.go(c, {"id": "2", "amount": 60}); bad = self.go(c, {"id": "3", "amount": 50}); self.world.fields["r.state"] = "open"; self.again(bad)
+        r = after.report(self.led)
+        self.assertEqual((r["claimed"], r["verified"]["right"], r["holds_now"]["right"], len(r["suspended"])), (3, 2, 1, 1))
+        self.assertEqual((r["targets"]["task_completion"]["right"], r["targets"]["extraction"]["right"], r["targets"]["extraction"]["of"]), (3, 2, 3))
+        self.assertEqual(after.interval(0, 0), None); self.assertEqual(after.interval(5, 5), [57, 100]); self.assertEqual(after.interval(0, 5), [0, 43])
+    def test_an_abandoned_run_counts_as_claimed(self):
+        with self.assertRaises(ZeroDivisionError): run(self.led, None, CLAIM, make(), lambda *_: 1 / 0)
+        r = after.report(self.led); self.assertEqual((r["claimed"], r["never_verified"], r["verified"]["of"]), (1, 1, 1))
+
+
+class IsItAnyGood(unittest.TestCase):
+    def test_lint(self):
+        serious = lambda c: [t for s, t in trial.lint(c) if s]
+        self.assertEqual(serious(make()), [])
+        self.assertTrue(serious(make(postconditions=[{"path": "r.state", "op": "eq", "value": "{status}"}])))
+        self.assertTrue(serious(make(postconditions=[{"path": "r.state", "op": "exists"}])))
+        self.assertTrue(serious(make(source={"optional": ["r.count"]}))); self.assertFalse(serious(make(source={"optional": ["r.state"]})))
+    def test_a_good_contract(self):
+        r = trial.try_out(make(max_attempts=2), CLAIM, GOOD); self.assertTrue(r["ok"], r)
+        self.assertEqual((r["read_but_nothing_depends_on_it"], r["claimed_but_never_checked"]), ([], []))
+        self.assertIn("a claim that is not true", r["scenarios"])
+    def test_holes(self):
+        weak = make(postconditions=[{"path": "r.state", "op": "eq", "value": "paid"}], max_attempts=2)
+        r = trial.try_out(weak, {**CLAIM, "note": "x"}, GOOD)
+        self.assertEqual(r["read_but_nothing_depends_on_it"], ["r.amount"]); self.assertEqual(r["claimed_but_never_checked"], ["amount", "note"])
+        self.assertIn("r.amount = 51 instead of 50", r["scenarios"]["changed amount"]["passes_anyway"])
+        self.assertFalse(trial.try_out(make(), CLAIM, GOOD)["ok"])        # one attempt: a late record is called missing
+        with self.assertRaises(ValueError): trial.try_out(weak, CLAIM, {**GOOD, "r.state": "open"})
+    def test_backtest(self):
+        h = [{"claim": CLAIM, "fields": GOOD, "source": "a", "truth": "good"}, {"claim": CLAIM, "fields": {**GOOD, "r.state": "open"}, "source": "b", "truth": "good"},
+             {"claim": CLAIM, "fields": GOOD, "source": "c", "truth": "bad"}, {"claim": {"id": "4"}, "fields": GOOD, "source": "d"}, {"claim": CLAIM, "fields": {}, "source": "e"}, {"claim": CLAIM, "fields": {**GOOD, "r.count": "many"}}]
+        r = trial.backtest(make(), h)
+        self.assertEqual(r["verdicts"], {"pass": 2, "fail": 1, "bad_claim": 1, "not_observed": 1, "blocked": 1})
+        self.assertEqual((r["against_people"]["passed_but_bad"], r["against_people"]["refused_but_good"], r["against_people"]["bad_cases"], r["against_people"]["good_cases"]), (["c"], ["b"], 1, 2))
+        self.assertEqual([f["source"] for f in r["findings"]], ["b", "d", "e", "line 6"])
+        self.assertIsNone(trial.backtest(make(), h[3:])["against_people"])
+        with self.assertRaises(ValueError): trial.backtest(make(), [{"claim": CLAIM, "fields": GOOD, "truth": "yes"}])
+    def test_advice(self):
+        for v in ("fail", "not_observed", "inapplicable", "blocked"): self.assertTrue(trial.advice(make(), v))
+        self.assertIsNone(trial.advice(make(), "pass"))
+
+
+def b64(v): return base64.b64encode(json.dumps(v).encode()).decode()
+
+EXPORTS = {
+    "langsmith": [{"id": "s1", "trace_id": "t", "run_type": "chain", "name": "agent", "child_runs": [
+        {"id": "a", "trace_id": "t", "run_type": "tool", "name": "refund", "inputs": {"amount": 5}, "outputs": {"id": "re_1"}, "status": "success", "start_time": "2026-01-01T00:00:00Z", "end_time": "2026-01-01T00:00:01Z"},
+        {"id": "b", "trace_id": "t", "run_type": "tool", "name": "refund", "inputs": {"amount": 6}, "outputs": None, "status": "error", "error": "boom", "end_time": "2026-01-01T00:00:01Z"},
+        {"id": "c", "trace_id": "t", "run_type": "tool", "name": "refund", "inputs": {"amount": 7}, "status": "pending"}]}],
+    "braintrust": {"events": [{"span_id": s, "root_span_id": "t", "span_attributes": {"type": "tool", "name": "refund"}, "input": {"amount": a}, "output": o, "error": e, "metrics": m} for s, a, o, e, m in (
+        ("a", 5, {"id": "re_1"}, None, {"start": 1767225600, "end": 1767225601}), ("b", 6, None, {"message": "boom"}, {"end": 1767225601}), ("c", 7, None, None, {}))] + [{"span_id": "x", "span_attributes": {"type": "llm"}}]},
+    "openinference": {"resourceSpans": [{"scopeSpans": [{"spans": [
+        {"traceId": "t", "spanId": s, "name": "refund", "startTimeUnixNano": "1767225600000000000", **({"endTimeUnixNano": "1767225601000000000"} if s != "c" else {}), "status": st,
+         "attributes": [{"key": "openinference.span.kind", "value": {"stringValue": "TOOL"}}, {"key": "input.value", "value": {"stringValue": json.dumps({"amount": a})}}] + ([{"key": "output.value", "value": {"stringValue": '{"id": "re_1"}'}}] if s == "a" else [])}
+        for s, a, st in (("a", 5, {}), ("b", 6, {"code": 2, "message": "boom"}), ("c", 7, {}))]}]}]},
+    "openai-agents": {"data": [{"id": s, "trace_id": "t", "started_at": "2026-01-01T00:00:00Z", "ended_at": end, "error": err, "span_data": {"type": "function", "name": "refund", "input": json.dumps({"amount": a}), "output": o}}
+        for s, a, o, err, end in (("a", 5, '{"id": "re_1"}', None, "2026-01-01T00:00:01Z"), ("b", 6, None, {"message": "boom", "data": None}, "2026-01-01T00:00:01Z"), ("c", 7, None, None, None))] + [{"id": "g", "span_data": {"type": "generation"}}]},
+    "temporal": {"events": [{"eventId": "1", "workflowExecutionStartedEventAttributes": {"workflowId": "t"}}] + [
+        {"eventId": s, "eventTime": "2026-01-01T00:00:00Z", "activityTaskScheduledEventAttributes": {"activityType": {"name": "refund"}, "input": {"payloads": [{"data": b64({"amount": a})}]}}} for s, a in (("a", 5), ("b", 6), ("c", 7))] + [
+        {"eventId": "9", "eventTime": "2026-01-01T00:00:01Z", "activityTaskCompletedEventAttributes": {"scheduledEventId": "a", "result": {"payloads": [{"data": b64({"id": "re_1"})}]}}},
+        {"eventId": "10", "eventTime": "2026-01-01T00:00:01Z", "activityTaskFailedEventAttributes": {"scheduledEventId": "b", "failure": {"message": "boom"}}}]},
+}
+MAP = {"tool": "refund", "actor": "bot", "claim": {"refund_id": "/output/id", "amount": "/input/amount"}}
+
+
+class Traces(unittest.TestCase):
+    def test_every_format_gives_the_same_calls(self):
+        for fmt, doc in EXPORTS.items():
+            with self.subTest(fmt):
+                calls = traces.FORMATS[fmt](doc)
+                self.assertEqual([(c["id"], c["trace"], c["tool"], c["input"], c["state"]) for c in calls], [("a", "t", "refund", {"amount": 5}, "done"), ("b", "t", "refund", {"amount": 6}, "error"), ("c", "t", "refund", {"amount": 7}, "unfinished")])
+                self.assertEqual((calls[0]["output"], calls[1]["error"].count("boom")), ({"id": "re_1"}, 1))
+                self.assertTrue(calls[0]["ended_at"].startswith("2026-01-01T00:00:01")); self.assertIsNone(calls[2]["ended_at"])
+                found, left = traces.claims(calls, MAP, fmt)
+                self.assertEqual([(c["refund_id"], c["amount"], c["actor"], c["trace"]["id"]) for c in found], [("re_1", 5, "bot", "a")]); self.assertEqual([x["id"] for x in left], ["b", "c"])
+                self.assertEqual(calls[0]["sha256"], traces.FORMATS[fmt](json.loads(json.dumps(doc)))[0]["sha256"])
+    def test_phoenix(self):
+        for attrs in ({"tool.name": "refund", "input.value": '{"amount": 5}', "output.value": "ok"}, {"tool": {"name": "refund"}, "input": {"value": '{"amount": 5}'}, "output": {"value": "ok"}}):
+            (c,) = traces.openinference({"data": [{"name": "x", "span_kind": "TOOL", "context": {"trace_id": "t", "span_id": "a"}, "status_code": "OK", "end_time": "2026-01-01T00:00:01Z", "attributes": attrs}, {"span_kind": "LLM", "attributes": {}}]})
+            self.assertEqual((c["tool"], c["input"], c["output"], c["state"]), ("refund", {"amount": 5}, "ok", "done"))
+    def test_answers_that_are_no_success(self):
+        def names(output, state="done", input_=None): return [n for n, _ in traces.suspicious({"id": "a", "input": input_, "output": output, "state": state})]
+        self.assertEqual(names({"id": "re_1", "status": "succeeded", "failed": 0}), [])
+        for out in ({"status_code": 403}, "HTTP 403 Forbidden", {"result": {"status": 500}}): self.assertEqual(names(out), ["refusal taken as success"], out)
+        for out in ({"error": "nope"}, {"success": False}, {"data": {"errors": ["x"]}}): self.assertEqual(names(out), ["error swallowed"], out)
+        for out in (None, "", {}, []): self.assertEqual(names(out), ["no answer"], out)
+        self.assertEqual(names({"passed": True, "total": 0}), ["nothing was checked"]); self.assertEqual(names({"total": 0, "items": []}), [])
+        self.assertEqual(names({"id": 1}, input_={"verified": True}), ["own word"]); self.assertEqual(names({"id": 1}, "unfinished"), ["no end"])
+        self.assertEqual(names({"error": None, "count": 3, "order": 404}), [])
+    def test_a_failed_call_is_no_claim(self):
+        found, left = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {"tool": "refund", "claim": {"amount": "/input/amount"}}, "langsmith")
+        self.assertEqual([c["amount"] for c in found], [5, 7]); self.assertEqual([x["id"] for x in left], ["b"])
+    def test_bad_mappings(self):
+        for m in ({"tool": "x"}, {"tool": "x", "claim": {}}, {"tool": "x", "claim": {"a": "output/id"}}, {**MAP, "extra": 1}):
+            with self.assertRaises(ValueError): traces.claims([], m, "langsmith")
+    def test_never_verified(self):
+        led = Ledger(":memory:"); found, _ = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}, "langsmith")
+        self.assertEqual(traces.never_verified(led, found), found)
+        run(led, None, found[0], make(), World()); self.assertEqual(traces.never_verified(led, found), [])
+        self.assertEqual(len(traces.never_verified(led, [{**found[0], "trace": {**found[0]["trace"], "trace": "other"}}])), 1)
+
+
+class Agents(unittest.TestCase):
+    def test_a_shared_credential_shows_over_mcp_too(self):
+        from verify import mcp_server
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"STRIPE_VERIFY_KEY": "rk_test_a", "STRIPE_AGENT_KEY": "rk_test_a", "VERIFY_LEDGER": os.path.join(d, "l.db")}):
+            os.environ.pop("VERIFY_CONTRACTS_DIR", None)
+            got, bad = mcp_server.call_tool("verify_check", {"contract_path": os.path.join(ROOT, "contracts", "refund.full.stripe.json"), "claim": {"charge_id": "c", "refund_id": "r", "amount": 5}},
+                                            lambda c: lambda *_: ({"refund.amount": 4, "refund.status": "succeeded"}, "{}"))
+        self.assertFalse(bad); self.assertEqual(got["independence"], "degraded")
+
+
+class CommandLine(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.d = t.name; self.world = World()
+        p = mock.patch("verify.cli.reader_for", lambda c: self.world); p.start(); self.addCleanup(p.stop)
+        self.c, self.claim, self.led = self.put("c.json", make(max_attempts=2)), self.put("claim.json", CLAIM), os.path.join(self.d, "l.db")
+    def put(self, name, v, lines=False):
+        p = os.path.join(self.d, name)
+        with open(p, "w") as f: f.write("".join(json.dumps(x) + "\n" for x in v) if lines else json.dumps(v))
+        return p
+    def cli(self, *a):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = cli.main(list(a))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_from_claim_to_reversal(self):
+        code, out, _ = self.cli("check", self.c, self.claim, "--ledger", self.led); self.assertEqual(code, 0); rid = json.loads(out)["run_id"]; self.assertNotIn("next", json.loads(out))
+        self.assertEqual(self.cli("recheck", self.led)[0], 0)
+        self.assertEqual(self.cli("try", self.c, "--ledger", self.led)[0], 0)
+        self.world.fields["r.state"] = "open"
+        code, out, _ = self.cli("recheck", self.led, "--run", rid); self.assertEqual((code, json.loads(out)["type"]), (1, "reversal"))
+        self.assertEqual(self.cli("ack", self.led, rid, "--by", "Ana")[0], 0)
+        rows = os.path.join(self.d, "rows.jsonl"); code, out, _ = self.cli("report", self.led, "--rows", rows)
+        self.assertEqual((code, json.loads(out)["holds_now"]["right"]), (0, 0)); self.assertTrue(json.loads(open(rows).read())["suspended"])
+        with self.assertRaises(FileExistsError): self.cli("report", self.led, "--rows", rows)                  # never over an existing file
+        code, out, _ = self.cli("check", self.c, self.claim, "--ledger", self.led); self.assertEqual(code, 1); self.assertTrue(json.loads(out)["next"])
+        self.assertEqual(self.cli("ledger", self.led)[0], 0)
+    def test_an_outage_is_reported(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led); self.world.fields = Blocked("down")
+        with mock.patch("verify.core.time.sleep"): self.assertEqual(self.cli("recheck", self.led)[0], 1)
+    def test_wrong_arguments(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led)
+        for a in (("recheck", self.led + ".no"), ("recheck", self.led, "--run", "nobody"), ("recheck", self.led, "--correction", "why"), ("report", self.led + ".no"), ("ack", self.led, "nobody", "--by", "x")): self.assertEqual(self.cli(*a)[0], 2, a)
+        self.assertFalse(os.path.exists(self.led + ".no"))
+        for a in (("recheck", self.led, "--days", "x"), ("recheck", self.led, "--hurry"), ("ack", self.led, "x"), ("try", self.c), ("traces", "nothing", self.c), ("check", self.c, self.claim, "--ledger")): self.assertNotEqual(self.cli(*a)[0], 0, a)
+    def test_days_and_due(self):
+        self.cli("check", self.c, self.claim, "--ledger", self.led)
+        self.assertIn("# 0 read again", self.cli("recheck", self.led, "--due")[2]); self.assertIn("# 1 read again", self.cli("recheck", self.led, "--days", "1")[2])
+    def test_register_first(self):
+        self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0)
+        self.assertEqual(self.cli("register", self.put("d.json", make()), "--ledger", self.led)[0], 2)           # same version, another body
+        later = self.put("k.json", {**CLAIM, "acted_at": datetime.now(timezone.utc).isoformat()})
+        self.assertEqual(json.loads(self.cli("check", self.c, later, "--ledger", self.led)[1])["independence"], "full")
+    def test_backtest_lint_try(self):
+        self.assertEqual(self.cli("lint", self.c)[0], 0); self.assertEqual(self.cli("lint", self.c, self.put("w.json", make(postconditions=[{"path": "r.state", "op": "exists"}])))[0], 1)
+        good = {"claim": CLAIM, "fields": GOOD}
+        self.assertEqual(self.cli("backtest", self.c, self.put("h.jsonl", [good], True))[0], 0); self.assertEqual(self.cli("backtest", self.c, self.put("e.jsonl", [], True))[0], 1)
+        self.assertEqual(self.cli("backtest", self.c, self.put("b.jsonl", [{**good, "truth": "bad"}], True))[0], 1)
+        self.assertEqual(self.cli("try", self.c, "--example", self.put("x.json", good))[0], 0); self.assertEqual(self.cli("try", self.c, "--example", self.put("y.json", {**good, "fields": {}}))[0], 2)
+    def test_traces(self):
+        p, m, out = self.put("t.jsonl", EXPORTS["langsmith"], True), self.put("m.json", {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}), os.path.join(self.d, "claims.jsonl")
+        code, text, _ = self.cli("traces", "langsmith", p); self.assertEqual((code, json.loads(text)["tools"]["refund"]), (1, {"calls": 3, "errors": 1}))
+        self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--out", out)[0], 0)
+        self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 1)
+        self.world.fields["r.amount"] = 5
+        self.assertEqual(self.cli("check-batch", self.c, out, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 0)
+        self.assertEqual(self.cli("traces", "langsmith", self.put("n.json", []))[0], 1)
+
+
+if __name__ == "__main__": unittest.main()

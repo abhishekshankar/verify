@@ -51,7 +51,7 @@ def make_reader(http):
         raw = {"conversation.exists": st == 200, "conversation.state": d.get("state"),
                "conversation.admin_replies": replies if st == 200 else None,
                "conversation.snoozed": (d.get("state") == "snoozed" or bool(d.get("snoozed_until"))) if st == 200 else None}
-        return raw, json.dumps(raw, sort_keys=True)
+        return raw, json.dumps(d, sort_keys=True)
     return reader
 
 

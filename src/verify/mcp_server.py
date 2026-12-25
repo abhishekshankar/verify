@@ -40,13 +40,13 @@ def call_tool(name, args, reader_for=None):
         c = contract.load(path)
         if not home and c["target_system"] in ("rest", "sql"):
             return {"error": "set VERIFY_CONTRACTS_DIR to the folder of contracts that people wrote; rest and sql contracts are used only from there"}, True
-        if reader_for is None:
-            from .cli import reader_for
+        from . import cli
+        reader_for = reader_for or cli.reader_for
         try:
             reader = reader_for(c)
         except SystemExit as e:              # cli.reader_for exits on missing env; report, don't die
             return {"error": str(e.code)}, True
-        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db"), False
+        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db", independence=cli.independence(c)), False
     raise KeyError(name)
 
 

@@ -1,0 +1,41 @@
+{
+  "id": "incident.closed.incidentio",
+  "version": "1.0.0",
+  "owner": "sre",
+  "target_system": "rest",
+  "subject_ref": "incident:{incident}",
+  "subject_present": "incident.exists",
+  "source": {
+    "url": "https://{env:INCIDENTIO_VERIFY_HOST}/v2/incidents/{incident}",
+    "auth": {
+      "env": "INCIDENTIO_VERIFY_TOKEN"
+    },
+    "fields": {
+      "incident.exists": "",
+      "incident.id": "/incident/id",
+      "incident.category": "/incident/incident_status/category"
+    }
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "incident.id",
+      "op": "eq",
+      "value": "{incident}"
+    },
+    {
+      "path": "incident.category",
+      "op": "eq",
+      "value": "closed"
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "incident.exists",
+    "incident.id",
+    "incident.category"
+  ]
+}

@@ -53,7 +53,7 @@ ZENDESK_SUBDOMAIN=... ZENDESK_AGENT_OAUTH=... ZENDESK_VERIFY_TOKEN=... verify de
 ### Any REST API or SQL database
 No adapter for your system? Describe the readback in the contract: a URL and JSON paths (`"target_system": "rest"`), or one `SELECT` (`"target_system": "sql"`, SQLite and PostgreSQL). Start from a ready-made one:
 ```bash
-verify init salesforce      # or jira, googlesheets, sql
+verify init salesforce      # or jira, googlesheets, gmail, incidentio, rootly, sql
 JIRA_VERIFY_HOST=acme.atlassian.net JIRA_VERIFY_TOKEN=me@acme.example:api-token \
   verify check contracts/issue.done.jira.json claim.jira.json
 ```
@@ -71,9 +71,18 @@ Many claims at once (one JSON object per line; exit 0 only if every claim passes
 verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verify.db
 ```
 
+## After the verdict
+A refund can be reversed next week. Re-checks read the record again and add to the ledger; the verdict itself is never edited.
+```bash
+verify recheck verify.db --days 30     # exit 1 when a pass no longer holds, or could not be read
+verify report verify.db                # claimed, verified, and what holds now; each target scored on its own
+verify report verify.db --rows runs.jsonl   # one flat row per run, for a warehouse
+```
+Test the contract itself: `verify lint`, `verify try` and `verify backtest` (`docs/CONTRACTS.md`). Check what an agent did before you had Verify, from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK or Temporal exports: `docs/TRACES.md`.
+
 ## Hosted ledger (optional)
 `hosted/` is an append-only, multi-tenant ledger API (SQLite or Postgres). Push a local ledger to it with
-`VERIFY_HOSTED_KEY=... verify push verify.db --to https://ledger.example.com`. The legacy AWS provisioning in `hosted/deploy/` is disabled for normal applies during the migration to the existing EC2 replacement; see that directory's README before any infrastructure work.
+`VERIFY_HOSTED_KEY=... verify push verify.db --to https://ledger.example.com`. Re-checks are pushed as events; its list of verdicts still shows each verdict as it was given, so use `verify report` for what holds now. The legacy AWS provisioning in `hosted/deploy/` is disabled for normal applies during the migration to the existing EC2 replacement; see that directory's README before any infrastructure work.
 
 ## Use from an agent
 `python -m verify.mcp_server` is an MCP server with `verify_check` and `verify_validate` (see `docs/MCP.md`). Framework examples are in `examples/`.
@@ -87,7 +96,7 @@ verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verif
 ## Layout
 Python API: `verify.check(contract, claim, reader)`; see `docs/ADAPTERS.md`. Contracts: `docs/CONTRACTS.md`.
 
-`src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`). The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`. `rest.py` and `sql.py` read any other system as the contract describes it (tested on local servers; no live Salesforce, Jira or Google run yet).
+`src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`); `after.py` holds re-checks and reports, `trial.py` tests contracts, `traces.py` reads other tools' exports. The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`. `rest.py` and `sql.py` read any other system as the contract describes it (tested on local servers; no live Salesforce, Jira, Google, incident.io or Rootly run yet).
 
 ## Status
-v0.5.0, on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.
+v0.6.0, on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.

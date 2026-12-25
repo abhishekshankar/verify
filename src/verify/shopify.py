@@ -77,7 +77,7 @@ def make_reader(http):
                "refund.amount": round(sum(float(t["amountSet"]["shopMoney"]["amount"]) for t in txns), 2) if r else None,
                "refund.transactions_ok": bool(txns) and all(t["kind"] == "REFUND" and t["status"] == "SUCCESS" for t in txns) if r else None,
                "order.refund_count": len(refunds) if order else None}
-        return raw, json.dumps(raw, sort_keys=True)
+        return raw, json.dumps(order, sort_keys=True)
     return reader
 
 

@@ -118,8 +118,8 @@ class TestTerminalAtomicity(unittest.TestCase):
 
         def evaluate_in_caller_txn(*a):
             led.db.execute("INSERT INTO w VALUES (1)")   # caller work open when the terminal step starts
-            return "pass", "L2", []
-        with mock.patch("verify.core.evaluate", evaluate_in_caller_txn):
+            return {"verdict": "pass", "level": "L2", "reasons": []}
+        with mock.patch("verify.core.judge", evaluate_in_caller_txn):
             with self.assertRaises(sqlite3.DatabaseError):
                 verify(led, None, {"id": "1"}, contract(), reader)
         self.assertTrue(led.db.in_transaction)

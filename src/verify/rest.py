@@ -18,7 +18,7 @@ optional  fields the API leaves out when they are empty. Any other field that is
 So a contract cannot choose where a request goes, and a credential goes only to the host the operator set next to it.
 """
 import base64, http.client, json, math, os, re, threading, urllib.error, urllib.parse, urllib.request
-from .core import Blocked
+from .core import Blocked, checks
 
 ENV_NAME = re.compile(r"[A-Z0-9_]*VERIFY[A-Z0-9_]*\Z")
 HOLE = re.compile(r"\{([^{}]*)\}")
@@ -48,6 +48,22 @@ TEMPLATES = {
                        [{"path": "issue.key", "op": "eq", "value": "{issue}"}, {"path": "issue.category", "op": "eq", "value": "done"}],
                        "https://{env:JIRA_VERIFY_HOST}/rest/api/3/issue/{issue}?fields=status", {"env": "JIRA_VERIFY_TOKEN", "scheme": "Basic"}),
              {"actor": "engineering-agent", "issue": "ENG-1"}),
+    # developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list. In the sender's own "sent" folder: that it was
+    # sent, not that it was read or even arrived. The scope gmail.metadata is not enough: it refuses q.
+    "gmail": (_contract("message.sent.gmail", "support", "message:{message_id}", {"message.found": "/messages/0/id", "message.count": "/resultSizeEstimate"},
+                        [{"path": "message.count", "op": "gt", "value": 0}],
+                        "https://{env:GMAIL_VERIFY_HOST}/gmail/v1/users/me/messages?q=rfc822msgid:{message_id}%20in:sent", {"env": "GMAIL_VERIFY_TOKEN"}, optional=["message.found"]),
+              {"actor": "support-agent", "message_id": "CAF...@mail.gmail.com"}),
+    # docs.incident.io/api-reference/incidents-v2/show (key scope: incidents.view)
+    "incidentio": (_contract("incident.closed.incidentio", "sre", "incident:{incident}", {"incident.exists": "", "incident.id": "/incident/id", "incident.category": "/incident/incident_status/category"},
+                             [{"path": "incident.id", "op": "eq", "value": "{incident}"}, {"path": "incident.category", "op": "eq", "value": "closed"}],
+                             "https://{env:INCIDENTIO_VERIFY_HOST}/v2/incidents/{incident}", {"env": "INCIDENTIO_VERIFY_TOKEN"}),
+                   {"actor": "sre-agent", "incident": "01FDAG4SAP5TYPT98WGR2N7W91"}),
+    # docs.rootly.com/api-reference/incidents/retrieves-an-incident. The status is a free text there, so the date is checked as well.
+    "rootly": (_contract("incident.resolved.rootly", "sre", "incident:{incident}", {"incident.exists": "", "incident.id": "/data/id", "incident.status": "/data/attributes/status", "incident.resolved_at": "/data/attributes/resolved_at"},
+                         [{"path": "incident.id", "op": "eq", "value": "{incident}"}, {"path": "incident.status", "op": "eq", "value": "resolved"}, {"path": "incident.resolved_at", "op": "exists"}],
+                         "https://{env:ROOTLY_VERIFY_HOST}/v1/incidents/{incident}", {"env": "ROOTLY_VERIFY_TOKEN"}, optional=["incident.resolved_at"]),
+               {"actor": "sre-agent", "incident": "a1b2c3d4-0000-4000-8000-000000000000"}),
     # developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/get (an empty cell has no values)
     # The contract names the spreadsheet, so a claim cannot point at another one: replace SPREADSHEET_ID.
     "googlesheets": (_contract("cell.updated.googlesheets", "operations", "cell:{cell}", {"cell.range": "/range", "cell.value": "/values/0/0"},
@@ -83,7 +99,7 @@ def problems(c):
     fields = s.get("fields")
     if not isinstance(fields, dict) or not all(isinstance(p, str) and (p == "" or p.startswith("/")) for p in fields.values()): errs.append('source.fields must map scope paths to JSON Pointers ("/a/b")')
     elif set(fields) != set(c["scope"]): errs.append(f"source.fields and scope differ: {sorted(set(fields) ^ set(c['scope']))}")
-    elif not any(fields.get(p.get("path")) for p in c["postconditions"]): errs.append('postconditions must check a field of the record: "" only says that there was an answer')
+    elif not any(fields.get(p.get("path")) for w, p in checks(c) if w.startswith(("post", "any_of"))): errs.append('postconditions must check a field of the record: "" only says that there was an answer')
     optional = s.get("optional", [])
     if not isinstance(optional, list) or not all(isinstance(p, str) and p in (fields if isinstance(fields, dict) else {}) for p in optional): errs.append("source.optional must list fields that are in source.fields")
     elif isinstance(fields, dict) and not any(v and p not in optional for p, v in fields.items()): errs.append("one field with a path must not be optional: without it, any other answer looks like a record")
@@ -187,7 +203,7 @@ def make_reader(contract, env=os.environ, get=http_get):
                 v = None
             if isinstance(v, (dict, list)) or (isinstance(v, float) and not math.isfinite(v)): raise Blocked(f"rest: {path} is not a single value (path {pointer})")
             fields[path] = v
-        return fields, json.dumps(fields, sort_keys=True)
+        return fields, body.decode("utf-8", "replace")
     return reader
 
 

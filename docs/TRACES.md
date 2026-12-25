@@ -1,0 +1,29 @@
+# Claims from other tools' traces
+
+What did the agent say it did last month, and did it happen? Export the traces, turn tool calls into claims, and check them. Nothing is fetched: Verify reads the file you exported.
+
+```bash
+verify traces langsmith runs.json                                      # the tools that were called, and answers that look wrong
+verify traces langsmith runs.json --map map.json --out claims.jsonl    # one claim per call
+verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verify.db
+verify traces langsmith runs.json --map map.json --ledger verify.db    # claims nobody ever verified; exit 1 if there are any
+```
+
+`map.json` says where a tool's call holds the fields of the claim, as JSON Pointers into `/input` and `/output`:
+```json
+{"tool": "refund_charge", "actor": "support-agent", "claim": {"charge_id": "/input/charge", "refund_id": "/output/id", "amount": "/input/amount"}}
+```
+A list of these maps several tools. A call that reported an error, or lacks a field, gives no claim; it is listed on stderr. Each claim carries the call's id and hash. The trace is the actor's own log: it says what to check and is never evidence.
+
+| Format | What to export | Calls taken |
+|---|---|---|
+| `langsmith` | runs as JSON, a list or `{"runs": [...]}`, also nested `child_runs` | `run_type` is `tool` |
+| `braintrust` | project logs or experiment rows as JSON | `span_attributes.type` is `tool` |
+| `openinference` | OTLP JSON, or spans from Phoenix's REST API | span kind `TOOL` |
+| `openai-agents` | the spans the SDK's trace processor exports | `span_data.type` is `function` |
+| `temporal` | a workflow's history as JSON; JSON payloads only | activities |
+
+One JSON document, or one object per line. The formats follow each project's documentation or source. They were tested on examples made from it and, for Temporal, on one of its own sample files; not on a customer's export. Braintrust's field names could be confirmed only in part. Try your export without `--map` first: it lists the tools it found.
+
+## Answers that look like success and are none
+Without `--map`, calls recorded as done are listed when the answer says otherwise: a 4xx or 5xx or "forbidden" in it, a filled `error` or `success: false`, no answer at all, "passed" with 0 tests, or a caller that passed `success: true` itself. Calls without an end are listed too. These are word patterns: read the call before you act on one.

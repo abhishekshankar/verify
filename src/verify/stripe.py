@@ -13,15 +13,16 @@ import os, sys, tempfile, json, base64, urllib.request, urllib.parse, urllib.err
 from .core import Ledger, verify, Blocked
 
 CONTRACT = {
-    "id": "refund.full.stripe", "version": "1.0.0", "owner": "support-ops",
+    "id": "refund.full.stripe", "version": "1.1.0", "owner": "support-ops",
     "target_system": "stripe", "subject_ref": "refund:{refund_id}",
     "preconditions":  [{"path": "charge.status", "op": "eq", "value": "succeeded"}],
     "postconditions": [{"path": "refund.status", "op": "eq", "value": "succeeded"},
                        {"path": "refund.amount", "op": "eq", "value": "{amount}"},
+                       {"path": "refund.charge", "op": "eq", "value": "{charge_id}"},
                        {"path": "charge.amount_refunded", "op": "eq", "value": "{amount}"}],
     "forbidden":      [{"path": "charge.refund_count", "op": "gt", "value": 1}],
     "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3,
-    "scope": ["charge.status", "charge.amount_refunded", "charge.refund_count", "refund.status", "refund.amount"],
+    "scope": ["charge.status", "charge.amount_refunded", "charge.refund_count", "refund.status", "refund.amount", "refund.charge"],
 }
 
 def test_key(name):
@@ -65,8 +66,9 @@ def make_reader(http, key):
                "charge.amount_refunded": c.get("amount_refunded") if sc == 200 else None,
                "charge.refund_count": len(rl.get("data", [])),
                "refund.status": r.get("status") if sr == 200 else None,
-               "refund.amount": r.get("amount") if sr == 200 else None}
-        return {k: v for k, v in raw.items() if k in CONTRACT["scope"]}, json.dumps(raw, sort_keys=True)
+               "refund.amount": r.get("amount") if sr == 200 else None,
+               "refund.charge": r.get("charge") if sr == 200 else None}
+        return raw, json.dumps({"refund": r, "charge": c, "refunds": rl}, sort_keys=True)
     return reader
 
 def run(http, agent_key, verify_key, ledger_path):

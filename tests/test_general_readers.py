@@ -69,6 +69,12 @@ class Rest(unittest.TestCase):
                 "error": "blocked", "null": "not_observed", "none": "not_observed", "twice": "blocked", "deep": "blocked", "wait": "blocked"}
         self.assertEqual({k: self.run_case(k)["verdict"] for k in want}, want)
 
+    def test_the_whole_answer_can_be_kept(self):
+        d, c = tempfile.mkdtemp(), case_contract()
+        with mock.patch.dict(os.environ, self.env): check(c, {"case": "1"}, cli.reader_for(c), ledger=os.path.join(d, "l.db"), raw_dir=os.path.join(d, "raw"))
+        (name,) = os.listdir(os.path.join(d, "raw"))
+        with open(os.path.join(d, "raw", name)) as f: self.assertEqual(json.load(f), ANSWERS["/case/1"][1])   # what the API sent, not what was taken from it
+
     def test_a_redirect_is_not_followed(self):
         Server.seen.clear()
         self.assertEqual(self.run_case("moved")["verdict"], "blocked")

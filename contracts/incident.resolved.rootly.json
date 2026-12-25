@@ -1,0 +1,50 @@
+{
+  "id": "incident.resolved.rootly",
+  "version": "1.0.0",
+  "owner": "sre",
+  "target_system": "rest",
+  "subject_ref": "incident:{incident}",
+  "subject_present": "incident.exists",
+  "source": {
+    "url": "https://{env:ROOTLY_VERIFY_HOST}/v1/incidents/{incident}",
+    "auth": {
+      "env": "ROOTLY_VERIFY_TOKEN"
+    },
+    "fields": {
+      "incident.exists": "",
+      "incident.id": "/data/id",
+      "incident.status": "/data/attributes/status",
+      "incident.resolved_at": "/data/attributes/resolved_at"
+    },
+    "optional": [
+      "incident.resolved_at"
+    ]
+  },
+  "preconditions": [],
+  "postconditions": [
+    {
+      "path": "incident.id",
+      "op": "eq",
+      "value": "{incident}"
+    },
+    {
+      "path": "incident.status",
+      "op": "eq",
+      "value": "resolved"
+    },
+    {
+      "path": "incident.resolved_at",
+      "op": "exists"
+    }
+  ],
+  "forbidden": [],
+  "required_level": "L2",
+  "settle_window_s": 1.0,
+  "max_attempts": 3,
+  "scope": [
+    "incident.exists",
+    "incident.id",
+    "incident.status",
+    "incident.resolved_at"
+  ]
+}

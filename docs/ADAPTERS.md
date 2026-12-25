@@ -36,6 +36,9 @@ Variables named in a contract must have `VERIFY` in their name: use a credential
 ## Who may write a contract
 A `rest` or `sql` contract says what is read, so the agent whose work is checked must not write it. The MCP server, which that agent calls, uses these contracts only from the folder in `VERIFY_CONTRACTS_DIR`. Make that folder read-only for the agent.
 
+## Keeping the provider's whole answer
+The ledger holds the fields in scope and the hash of the whole answer. `verify check … --raw evidence/` also keeps the answer itself, in a file named after that hash that only you can read. It can hold personal data the contract never names, so it is off by default and never pushed to a hosted ledger.
+
 ## Your own reader, in Python
 
 ```python
@@ -58,7 +61,7 @@ if not result["ok"]:
 
 Rules for a reader:
 - Use a credential the acting agent does not hold; otherwise record `independence="degraded"`.
-- Return only fields listed in the contract's `scope`.
+- Fields outside the contract's `scope` are dropped.
 - Raise `Blocked` for anything that stops a readback. Never guess a value; a missing field fails closed.
 - `retry_after` (seconds) is honoured; otherwise backoff doubles per attempt, capped at 60 s, up to `max_attempts`.
 

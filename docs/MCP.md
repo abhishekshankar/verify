@@ -3,7 +3,7 @@
 `python -m verify.mcp_server` is a stdio MCP server (JSON-RPC 2.0, newline-delimited, protocol `2025-06-18`, stdlib only).
 
 Tools:
-- `verify_check` — `{contract_path, claim, ledger?}` → `{run_id, verdict, level, reasons, ok}`. Reads back with the adapter
+- `verify_check` — `{contract_path, claim, ledger?}` → `{run_id, verdict, level, reasons, independence, ok}`. Reads back with the adapter
   for the contract's `target_system`, using the same env vars as `verify check`
   (`STRIPE_VERIFY_KEY`; `ZENDESK_SUBDOMAIN` + `ZENDESK_VERIFY_TOKEN`; `HUBSPOT_VERIFY_TOKEN`). A missing key is returned as a
   tool error. `ledger` defaults to `verify.db` in the server's working directory.

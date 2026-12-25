@@ -60,12 +60,15 @@ def make_reader(http):
     def reader(_unused, claim):
         st, t = http("GET", f"/tickets/{claim['ticket']}.json")
         sc, c = http("GET", f"/tickets/{claim['ticket']}/comments.json")
+        answer = json.dumps({"ticket": t, "comments": c}, sort_keys=True)
         t = t.get("ticket", {}) if st == 200 else {}
         submitter = t.get("requester_id")
-        replies = sum(1 for x in c.get("comments", []) if x.get("public") and x.get("author_id") != submitter) if sc == 200 else 0
+        told = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != submitter] if sc == 200 else []
+        replies = len(told)
         raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"),
-               "ticket.public_agent_replies": replies, "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", [])}
-        return raw, json.dumps(raw, sort_keys=True)
+               "ticket.public_agent_replies": replies, "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
+               "ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None}   # what the customer was told
+        return raw, answer
     return reader
 
 def run(agent_http, verify_http, independence, ledger_path):

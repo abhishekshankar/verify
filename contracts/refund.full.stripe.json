@@ -1,6 +1,6 @@
 {
   "id": "refund.full.stripe",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "owner": "support-ops",
   "target_system": "stripe",
   "subject_ref": "refund:{refund_id}",
@@ -23,6 +23,11 @@
       "value": "{amount}"
     },
     {
+      "path": "refund.charge",
+      "op": "eq",
+      "value": "{charge_id}"
+    },
+    {
       "path": "charge.amount_refunded",
       "op": "eq",
       "value": "{amount}"
@@ -43,6 +48,7 @@
     "charge.amount_refunded",
     "charge.refund_count",
     "refund.status",
-    "refund.amount"
+    "refund.amount",
+    "refund.charge"
   ]
 }

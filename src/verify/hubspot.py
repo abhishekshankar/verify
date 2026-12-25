@@ -46,7 +46,7 @@ def make_reader(http):
         raw = {"deal.exists": st == 200, "deal.dealstage": p.get("dealstage"),
                "deal.amount": float(amt) if amt not in (None, "") else None,     # HubSpot returns strings
                "deal.company_id": companies[0] if len(companies) == 1 else (companies or None)}
-        return raw, json.dumps(raw, sort_keys=True)
+        return raw, json.dumps(d, sort_keys=True)
     return reader
 
 

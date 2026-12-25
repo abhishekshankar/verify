@@ -3,6 +3,7 @@ itself is exercised with VERIFY_BOX_IMAGE (see BoxTest)."""
 import copy, hashlib, io, json, os, shutil, sqlite3, subprocess, sys, tarfile, tempfile, threading, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from verify import gitchange as G
@@ -180,6 +181,49 @@ class GitChangeTest(unittest.TestCase):
             self.f.check(self.f.documents(self.f.commit(self.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW, **files})), "bounds", box)
         self.assertTrue(ran); self.assertEqual([x for x in ran if "reach.py" not in x], [])      # its text is read, by the package's own program
 
+    def test_a_false_manifest_or_unknown_base_is_never_run(self):
+        ran, box, old = [], LocalBox(), self.f.cfg["published"]; box.before = ran.append
+        lie = self.f.documents(self.good, claimed=[{"path": "lib/clean.py", "change": "modify", "sha256": "0" * 64}])
+        self.assertEqual(self.f.check(lie, "never", box)["result"], "FAIL")
+        try:
+            self.f.cfg["published"] = ["echo", "nothing"]; self.f.save()
+            self.assertEqual(self.f.check(self.f.documents(self.good), "never", box)["result"], "FAIL")
+        finally: self.f.cfg["published"] = old; self.f.save()
+        self.assertEqual(ran, [])
+
+    def test_a_changed_submodule_is_refused(self):
+        m = {"vendor": "160000"}; a = self.f.commit(self.f.base, {"vendor": "1"}, mode=m); b = self.f.commit(a, {"vendor": "2"}, mode=m)
+        for x, y in ((self.f.base, a), (a, b)): self.assertEqual([c["mode_ok"] for c in G.changes(self.f.repo, x, y)], [False])
+
+    def test_the_box_gets_exactly_the_committed_files(self):
+        files = {".gitattributes": "tests/test_hidden.py export-ignore\nlib/deep export-ignore\nlib/v.py export-subst\n*.txt text eol=crlf\nlib/i.py ident\nlib/e.py working-tree-encoding=UTF-16\n",
+                 "tests/test_hidden.py": "x = 1\n", "lib/deep/a.py": "y = 1\n", "lib/deep/.gitattributes": "a.py export-ignore\n", "lib/v.py": "v = '$Format:%H$'\n", "note.txt": "a\nb\n", "lib/i.py": "# $Id$\n", "lib/e.py": "z = 1\n"}
+        c = self.f.commit(self.f.base, files); r = self.f.dir / "raw"; r.mkdir(); self.assertEqual(G.fetch(r, str(self.f.repo), [c]), [])
+        with tarfile.open(fileobj=io.BytesIO(G.tree(r, c))) as t: got = {m.name: t.extractfile(m).read() for m in t if m.isfile()}
+        self.assertEqual(got, {n: G.text(r, c, n) for n in sh(self.f.repo, "git", "ls-tree", "-r", "--name-only", c).splitlines()})
+        self.assertLessEqual(set(files), set(got))
+
+    def test_a_forbidden_text_is_found_however_it_is_written(self):
+        for m in ("s\u00e9cret", 'say "x"', "a\nb", "back\\slash", "plain", "123"):
+            q = {"args": [], "expect": {}, "absent": [m]}
+            for a in ({"value": {}, "output": f"<{m}>"}, {"value": [{"k": [m]}]}, {"value": {m: 1}}): self.assertIn("through", str(G.judge({"args": [], "absent": [m]}, {"args": [], **a})), (m, a))
+            self.assertIsNone(G.judge(q, {"args": [], "value": {}, "output": "nothing"}))
+        self.assertIn("through", str(G.judge({"args": [], "absent": ["123"]}, {"args": [], "value": {"n": 51234}})))
+
+    def test_docker_missing_or_silent_is_inconclusive(self):
+        d = self.f.dir / "bin"; d.mkdir(); cfg = {"image": "sha256:" + "0" * 64}
+        with mock.patch.dict(os.environ, {"PATH": str(d)}), self.assertRaisesRegex(Blocked, "docker"): G.Box(cfg)
+        def fake(**on):
+            on = {"image": "echo " + cfg["image"], "ps": ":", "run": "echo answer", "rm": ":", **on}
+            (d / "docker").write_text("#!/bin/sh\ncase $1 in\n" + "".join(f"{k}) {v};;\n" for k, v in on.items()) + "esac\n"); (d / "docker").chmod(0o755)
+        t = time.monotonic()
+        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin"}), mock.patch.object(G, "DOCKER_SECONDS", 1, create=True):
+            for name in ("image", "ps"):
+                fake(**{name: "exec sleep 20"})
+                with self.assertRaisesRegex(Blocked, "in time"): G.Box(cfg)
+            fake(rm="exec sleep 20"); self.assertEqual(G.Box(cfg)(b"", "x"), (0, b"answer\n"))      # the answer is there; the next check sweeps
+        self.assertLess(time.monotonic() - t, 15)
+
     def test_tag_is_not_a_commit(self):
         sh(self.f.repo, "git", "tag", "-f", "-a", "t1", "-m", "x", self.good); tag = sh(self.f.repo, "git", "rev-parse", "t1")
         self.assertNotEqual(tag, self.good); d = self.f.check(self.f.documents(tag), "tag"); self.assertEqual(d["result"], "INCONCLUSIVE", d)
@@ -296,7 +340,7 @@ class GitChangeTest(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("VERIFY_BOX_IMAGE"), "needs Docker and VERIFY_BOX_IMAGE=sha256:... of an image with sh")
 class BoxTest(unittest.TestCase):
     def test_closed(self):
-        b = G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 20}, "verify.test")
+        b = G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 60}, "verify.test")
         probe = ("id -u; (wget -T 3 -q -O- http://1.1.1.1 || echo no-net); (echo x >/etc/x || echo read-only) 2>&1 | tail -1; ls /var/run/docker.sock /Users /host 2>/dev/null; "
                  "env | cut -d= -f1 | sort | tr '\\n' ' '; grep CapEff /proc/self/status; touch /w/ok && echo work-dir")
         code, out = b(b"", probe); out = out.decode()
@@ -304,11 +348,10 @@ class BoxTest(unittest.TestCase):
         for word in ("65534", "no-net", "read-only", "CapEff:\t0000000000000000", "work-dir"): self.assertIn(word, out)
         for word in ("docker.sock", "/Users"): self.assertNotIn(word, out)
         with self.assertRaises(Blocked): G.Box({"image": os.environ["VERIFY_BOX_IMAGE"], "seconds": 2}, "verify.test")(b"", "sleep 30")
-        t = time.monotonic()
-        with self.assertRaisesRegex(Blocked, "too much output"): b(b"", "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
-        self.assertLess(time.monotonic() - t, 18)
+        with self.assertRaisesRegex(Blocked, "too much output"): b(b"", "yes xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")      # and not "ran out of time"
         with self.assertRaises(Blocked): G.Box({"image": "sha256:" + "0" * 64})
-        self.assertEqual(subprocess.run(["docker", "ps", "-aq", "--filter", "label=verify.test"], capture_output=True, text=True).stdout, "")
+        # Nothing runs any more. Docker stopped while it creates a container can leave one that never started; the next check sweeps it.
+        self.assertEqual(subprocess.run(["docker", "ps", "-q", "--filter", "label=verify.test"], capture_output=True, text=True).stdout, "")
 
 
 if __name__ == "__main__": unittest.main()

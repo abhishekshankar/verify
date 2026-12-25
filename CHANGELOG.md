@@ -1,5 +1,6 @@
 # Changelog
 ## Unreleased
+- `verify engineering`: checks one code change against what was authorized: exact commits, only the allowed files, the project's tests and own examples in closed containers. See `docs/GIT-CHANGE.md`
 - `verify ledger verify` accepts an export of a hosted ledger in which old events had their content erased, and lists them: their place in the chain is checked, the rest of such a line cannot be. In code: `verify_export(lines, erased=[])`; without the list such an export still fails
 
 ## 0.5.0 (2026-12-24)

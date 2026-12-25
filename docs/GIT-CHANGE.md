@@ -1,6 +1,6 @@
 # Checking one code change
 
-`target_system: git-change` checks one commit against what was authorized. Status: on a local branch, used first for one proof; not released.
+`target_system: git-change` checks one commit against what was authorized. Status: used first for one proof; not in a release yet.
 
 ```
 verify engineering hash  <package>
@@ -19,8 +19,8 @@ verify engineering read  <ledger.db> <candidate sha256>
 4. Protected files (tests, settings, package lists) are unchanged. The package's own program reads the changed files, without running them, and names what
    they use now and did not use before: system access, dynamic code, foreign imports, ways to notice the examiner, silenced checks. Any of these fails, and so
    do control, format, private and other characters that show nothing. Letters that only look like other letters are not refused. Code that fails up to here is never run.
-5. In closed containers: every test the base has must be there and pass; none may be skipped. The added tests must pass, and fail on the old code. The project's own commands must succeed.
-   A run that reports success and then ends with an error fails. A test that runs out of time says nothing about the code: INCONCLUSIVE.
+5. In closed containers, which get the files exactly as committed whatever `.gitattributes` says: every test the base has must be there and pass; none may be skipped. The added tests must pass, and fail on the old code. The project's own commands must succeed.
+   A run that reports success and then ends with an error fails. A test that runs out of time, or a Docker that is missing or does not answer, says nothing about the code: INCONCLUSIVE.
 6. Verify's own examples, fixed and random, are asked in the box and judged outside it. They must also show the problem on the old code.
    The package's program that asks them can set wires: such a program names the dangerous things on its list when the code reaches for one while it answers, however the name was put together, and allows no change to the common built-in objects.
 

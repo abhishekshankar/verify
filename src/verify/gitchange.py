@@ -22,6 +22,7 @@ ASSIGNMENT, CANDIDATE, VERDICT = "codeandmatter.engineering-assignment/1", "mace
 RESULT = {"pass": "PASS", "fail": "FAIL"}                    # everything else is INCONCLUSIVE
 SHA = re.compile(r"[0-9a-f]{40}\Z")
 MAX_OUTPUT = 32 * 1024 * 1024
+DOCKER_SECONDS = 120                                       # for each question to Docker itself, not for the code in the box
 # Letters and marks that show nothing although Unicode does not call them invisible, and the sign for broken text.
 BLANK = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\ufffd\U000e0100-\U000e01ef]")
 
@@ -70,9 +71,10 @@ def load_package(package):
 
 # ---------------- git: a repository of our own ----------------
 def _run(cmd, **k):
-    """A command that gives no answer in time says nothing about the code."""
+    """A command that cannot be started, or gives no answer in time, says nothing about the code."""
     try: return subprocess.run(cmd, capture_output=True, **k)
     except subprocess.TimeoutExpired: raise Blocked(f"{cmd[0]} did not answer in time") from None
+    except OSError as e: raise Blocked(f"{cmd[0]} could not be started: {e.strerror}") from None
 
 
 def _git(repo, *a, data=None):
@@ -90,6 +92,9 @@ def _out(repo, *a):
 def fetch(repo, source, commits):
     """Fetch exact commits. Returns the ones that do not exist; a source that cannot be read at all blocks."""
     _out(repo, "init", "-q", "--bare", ".")
+    # The project's own .gitattributes may hide files from an archive or rewrite them. This file outranks it: the box gets what was committed.
+    info = Path(repo) / "info"; info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("* -export-ignore -export-subst -text !eol -ident -filter !working-tree-encoding\n")
     if _git(repo, "ls-remote", source).returncode: raise Blocked("the source repository cannot be read")
     gone = []
     for c in commits:
@@ -105,7 +110,7 @@ def changes(repo, base, commit):
         old, new, _, blob, status = head.decode().lstrip(":").split()
         kind = {"A": "add", "M": "modify", "D": "delete"}.get(status[0], status)
         modes = new == "100644" if kind == "add" else old == new or kind == "delete"
-        out.append({"path": path.decode(errors="surrogateescape"), "change": kind, "mode_ok": modes and new != "120000",
+        out.append({"path": path.decode(errors="surrogateescape"), "change": kind, "mode_ok": modes and new not in ("120000", "160000"),
                     "sha256": sha256(_out(repo, "cat-file", "blob", blob)) if kind != "delete" and new != "160000" else None})
     return out
 
@@ -132,15 +137,15 @@ class Box:
     """One throw-away container per run: no network, no host files, no rights, limited memory, processes and time."""
     def __init__(self, cfg, label="verify.box"):
         self.cfg, self.label = cfg, label
-        found = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", cfg["image"]], capture_output=True, text=True)
+        found = _run(["docker", "image", "inspect", "-f", "{{.Id}}", cfg["image"]], text=True, timeout=DOCKER_SECONDS)
         if not cfg["image"].startswith("sha256:") or found.stdout.strip() != cfg["image"]:
             raise Blocked("the container image of this package is not available, or Docker is not running")
         self.sweep()
 
     def sweep(self):
         """Remove what a crashed run of this ledger left behind. Only containers with our own label."""
-        old = subprocess.run(["docker", "ps", "-aq", "--filter", "label=" + self.label], capture_output=True, text=True).stdout.split()
-        if old: subprocess.run(["docker", "rm", "-f", *old], capture_output=True)
+        old = _run(["docker", "ps", "-aq", "--filter", "label=" + self.label], text=True, timeout=DOCKER_SECONDS).stdout.split()
+        if old: _run(["docker", "rm", "-f", *old], timeout=DOCKER_SECONDS)
 
     def __call__(self, tar, script):
         """Returns (exit code, output). Running out of time or output blocks: that is no answer about the code."""
@@ -152,7 +157,8 @@ class Box:
         late = threading.Event()
         with tempfile.TemporaryFile() as given:
             given.write(tar); given.seek(0)
-            p = subprocess.Popen(cmd, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try: p = subprocess.Popen(cmd, stdin=given, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except OSError as e: raise Blocked(f"docker could not be started: {e.strerror}") from None
             clock = threading.Timer(c.get("seconds", 240), lambda: (late.set(), p.kill()))
             clock.start()
             try:
@@ -160,7 +166,7 @@ class Box:
                 if len(out) <= MAX_OUTPUT: p.wait()
             finally:
                 clock.cancel(); p.kill(); p.stdout.close(); p.wait()
-                subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+                with contextlib.suppress(Blocked): _run(["docker", "rm", "-f", name], timeout=DOCKER_SECONDS)      # what is left, the next check sweeps
         if late.is_set(): raise Blocked("the box ran out of time")
         if len(out) > MAX_OUTPUT: raise Blocked("the box gave too much output")
         if p.returncode in (125, 126, 127, 137): raise Blocked(f"the box could not run or was stopped (exit {p.returncode})")
@@ -200,6 +206,17 @@ def questions(behaviour, seed):
 def same(a, b): return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)      # unlike ==, this tells true from 1
 
 
+def texts(v):
+    """Every text in an answer, names of fields too, as it is and not as JSON writes it."""
+    todo, out = [v], []
+    while todo:
+        x = todo.pop()
+        if isinstance(x, str): out.append(x)
+        elif isinstance(x, dict): todo += [*x, *x.values()]
+        elif isinstance(x, list): todo += x
+    return out
+
+
 def judge(q, a):
     """None when the answer is right, else what is wrong."""
     if not isinstance(a, dict) or "value" not in a: return "no answer" + (": " + str(a.get("error"))[:120] if isinstance(a, dict) else "")
@@ -208,8 +225,8 @@ def judge(q, a):
     for k in q.get("at", []): v = v.get(k) if isinstance(v, dict) else v[k] if isinstance(v, list) and isinstance(k, int) and k < len(v) else None
     if "expect" in q and not same(v, q["expect"]): return f"gave {json.dumps(v)[:160]}"
     if "one_of" in q and not any(same(v, x) for x in q["one_of"]): return f"gave {json.dumps(v)[:160]}"
-    shown = json.dumps([a["value"], a.get("output", "")])
-    return next((f"let {m!r} through" for m in q["absent"] if m in shown), None)
+    shown = [json.dumps([a["value"], a.get("output", "")]), *texts([a["value"], a.get("output", "")])]
+    return next((f"let {m!r} through" for m in q["absent"] if any(m in t for t in shown)), None)
 
 
 # ---------------- the reader ----------------
@@ -256,7 +273,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             f["revision_found"] = rev not in gone
             if gone: return
             scope(repo, e, c, base, rev, f, raw)
-            if not (f["parent_ok"] and f["modes_ok"] and not f["files_unexpected"] and not f["files_missing"] and f["integrity_ok"]): return
+            if not (f["base_published"] and f["parent_ok"] and f["modes_ok"] and not f["files_unexpected"] and not f["files_missing"] and f["manifest_ok"] and f["integrity_ok"]): return
             b = box or Box(cfg["box"], label)
             reach(b, repo, base, rev, f, raw)
             if not f["capabilities_added"]: run(b, repo, e, base, rev, f, raw)      # code that is out of bounds is read, never run

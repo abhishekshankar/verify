@@ -6,10 +6,12 @@ import json, urllib.request
 from .core import Ledger
 from .rest import _NoRedirect
 
+OPENER = None      # what sends instead of a plain opener that follows no redirect: verify_cli sets it while it publishes
+
 def _call(base, key, method, path, body=None):
     req = urllib.request.Request(base.rstrip("/") + path, method=method, data=json.dumps(body).encode() if body is not None else None,
                                  headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"})
-    with urllib.request.build_opener(_NoRedirect).open(req, timeout=30) as r: return json.loads(r.read())
+    with (OPENER or urllib.request.build_opener(_NoRedirect)).open(req, timeout=30) as r: return json.loads(r.read())
 
 def push(ledger_path, base, key, batch=500):
     if set(base) & set("@?#"): raise ValueError("--to takes the address alone, without a user name or a key in it")

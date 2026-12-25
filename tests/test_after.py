@@ -1302,6 +1302,12 @@ class CommandLine(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VERIFY_HOSTED_KEY": "k"}):
             for e, said in ((no, "401 Unauthorized"), (urllib.error.URLError("refused"), "refused"), (TimeoutError("timed out"), "timed out"), (ValueError("no JSON"), "no JSON"), (KeyError("head"), "does not answer like a ledger")):
                 with mock.patch("verify.push._call", side_effect=e): code, _, err = self.cli("push", self.led, "--to", "https://x.invalid"); self.assertEqual(code, 2); self.assertIn(said, err); self.assertNotIn("Traceback", err)
+    def test_a_refused_push_passes_the_reason_on_but_not_the_key(self):
+        Ledger(self.led)
+        for body, said in ((b'{"error": "nothing was stored"}\x1b[2J', "nothing was stored"), (b"you sent top-secret", "you sent ..."), (b"x" * 495 + b"top-secret", "xxx")):
+            no = urllib.error.HTTPError("https://x.invalid/v1", 400, "Bad Request", {}, io.BytesIO(body))
+            with mock.patch.dict(os.environ, {"VERIFY_HOSTED_KEY": "top-secret"}), mock.patch("verify.push._call", side_effect=no): code, _, err = self.cli("push", self.led, "--to", "https://x.invalid")
+            self.assertEqual(code, 2); self.assertIn(said, err); self.assertNotIn("top-", err); self.assertNotIn("\x1b", err); self.assertEqual(err.count("\n"), 1)
     def test_a_ledger_that_was_damaged(self):
         self.assertEqual(self.cli("check", self.c, self.put("k.json", CLAIM), "--ledger", self.led)[0], 0)
         led = Ledger(self.led)

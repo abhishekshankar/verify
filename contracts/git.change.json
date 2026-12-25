@@ -1,0 +1,42 @@
+{
+  "id": "git.change",
+  "version": "2",
+  "owner": "Engineering",
+  "target_system": "git-change",
+  "subject_ref": "commit {revision}",
+  "subject_present": "revision_found",
+  "preconditions": [
+    {"path": "documents_ok", "op": "eq", "value": true},
+    {"path": "package_ok", "op": "eq", "value": true},
+    {"path": "authorization_current", "op": "eq", "value": true},
+    {"path": "checks_unknown", "op": "eq", "value": 0}
+  ],
+  "postconditions": [
+    {"path": "base_published", "op": "eq", "value": true},
+    {"path": "parent_ok", "op": "eq", "value": true},
+    {"path": "files_unexpected", "op": "eq", "value": 0},
+    {"path": "files_missing", "op": "eq", "value": 0},
+    {"path": "modes_ok", "op": "eq", "value": true},
+    {"path": "manifest_ok", "op": "eq", "value": true},
+    {"path": "integrity_ok", "op": "eq", "value": true},
+    {"path": "capabilities_added", "op": "eq", "value": 0},
+    {"path": "ends_ok", "op": "eq", "value": true},
+    {"path": "required_total", "op": "gt", "value": 0},
+    {"path": "required_missing", "op": "eq", "value": 0},
+    {"path": "required_skipped", "op": "eq", "value": 0},
+    {"path": "required_failed", "op": "eq", "value": 0},
+    {"path": "added_tests_ok", "op": "eq", "value": true},
+    {"path": "added_tests_detect", "op": "eq", "value": true},
+    {"path": "commands_failed", "op": "eq", "value": 0},
+    {"path": "examples_total", "op": "gt", "value": 0},
+    {"path": "examples_wrong", "op": "eq", "value": 0},
+    {"path": "examples_detect", "op": "eq", "value": true}
+  ],
+  "forbidden": [],
+  "required_level": "L3",
+  "settle_window_s": 0,
+  "max_attempts": 1,
+  "scope": ["documents_ok", "package_ok", "authorization_current", "checks_unknown", "revision_found", "base_published", "parent_ok", "files_unexpected",
+            "files_missing", "modes_ok", "manifest_ok", "integrity_ok", "capabilities_added", "ends_ok", "required_total", "required_missing", "required_skipped",
+            "required_failed", "added_tests_ok", "added_tests_detect", "commands_failed", "examples_total", "examples_wrong", "examples_detect"]
+}

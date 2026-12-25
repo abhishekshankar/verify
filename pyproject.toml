@@ -26,7 +26,7 @@ Homepage = "https://github.com/abhishekshankar/verify"
 Issues = "https://github.com/abhishekshankar/verify/issues"
 
 [project.scripts]
-verify = "verify.cli:main"
+verify = "verify_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

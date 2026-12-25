@@ -53,3 +53,11 @@ REVOKE UPDATE, DELETE, TRUNCATE ON tenant, event, event_payload, tombstone, run,
 GRANT SELECT, INSERT ON event, tombstone TO verify_retention;
 GRANT SELECT, DELETE ON event_payload TO verify_retention;
 REVOKE UPDATE, TRUNCATE ON tenant, event, event_payload, tombstone, run, verdict, access_log FROM verify_retention;
+
+-- Reader keys: may read engineering verdicts and nothing else. The app only looks them up; the owner role makes and revokes them.
+-- To add this to an existing database, run only this block, as the owner role: the REVOKE of verify_app above also takes back the
+-- column right that lightsail/target_runtime_grants.sql gives, and without it the app cannot append.
+CREATE TABLE IF NOT EXISTS reader_key(key_sha256 TEXT PRIMARY KEY, tenant_id TEXT NOT NULL REFERENCES tenant(id), name TEXT NOT NULL,
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT);
+REVOKE ALL ON reader_key FROM verify_app, verify_retention;
+GRANT SELECT ON reader_key TO verify_app;

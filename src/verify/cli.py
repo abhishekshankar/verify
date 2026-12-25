@@ -18,6 +18,7 @@
   verify --version
   verify demo {local,stripe,zendesk}
   verify selfcheck
+  verify engineering {hash,check,read} ...   one code change in a Git repository (see docs/GIT-CHANGE.md)
 """
 import http.client, json, os, re, sqlite3, sys, urllib.error
 from datetime import datetime, timedelta, timezone
@@ -329,7 +330,10 @@ def command(a):
         if not key: print("error: set VERIFY_HOSTED_KEY", file=sys.stderr); return 2
         if not (key.isascii() and key.isprintable()): print("error: VERIFY_HOSTED_KEY holds a character no key has", file=sys.stderr); return 2   # http.client would print it
         try: r = push(a[1], a[3], key)
-        except urllib.error.HTTPError as e: print(f"error: {e.url} answered {e.code} {e.reason}", file=sys.stderr); return 2
+        except urllib.error.HTTPError as e:                      # the server says why; one that repeats what it was sent must not show the key
+            try: why = "".join(c for c in e.read(9999).decode(errors="replace").replace(key, "...") if c.isprintable())[:500]
+            except (OSError, http.client.HTTPException): why = ""
+            print(f"error: {e.url} answered {e.code} {e.reason}{why and ': ' + why}", file=sys.stderr); return 2
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as e: print(f"error: {e}", file=sys.stderr); return 2
         except (LookupError, TypeError): print(f"error: {a[3]} does not answer like a ledger", file=sys.stderr); return 2
         print(f"pushed {r['pushed']} events, head {r['head']}"); return 0
@@ -349,6 +353,9 @@ def command(a):
         print("hash chain intact:", ok)
         if odd: print(f"the events are as they were written, but the list above says something else about {', '.join(map(str, odd[:20]))}{', ...' if len(odd) > 20 else ''}", file=sys.stderr)
         return 0 if ok else 1
+    if a[:1] == ["engineering"]:
+        from . import gitchange
+        return gitchange.main(a[1:])
     if a[:2] == ["demo", "local"]: local.demo(); return 0
     if a[:2] == ["demo", "stripe"]: stripe.main(); return 0
     if a[:2] == ["demo", "zendesk"]: zendesk.main(); return 0

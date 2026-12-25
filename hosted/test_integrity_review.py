@@ -410,6 +410,13 @@ class IntegrityCheckTool(Base):
         return subprocess.run([sys.executable, "-m", "hosted.integrity_check", "--dsn", PG, *args], cwd=root, env=env,
                               capture_output=True, text=True, timeout=120)
 
+    def test_a_database_from_before_reader_keys(self):
+        self.seed(); out = os.path.join(self.dir, "report.json")
+        self.tamper("ALTER TABLE reader_key RENAME TO reader_key_away")
+        try: r = self.run_cli("--output", out)
+        finally: self.tamper("ALTER TABLE reader_key_away RENAME TO reader_key")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
     def test_cli_clean_then_tampered_no_secrets_and_no_writes(self):
         self.seed(); self.seed("globex", "key-globex", old=True); self.store.purge("globex", 400)
         counts = {t: self.count(t) for t in integrity_check.TABLES}

@@ -36,11 +36,11 @@ A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value`
 
 ## Verdict order
 1. The reader found no record at all → `not_observed`.
-2. A precondition is false → `inapplicable`.
+2. A precondition is false → `inapplicable`. While the subject is absent, only preconditions on another record can say so: the record may just be late.
 3. The subject is absent → `not_observed` (retried up to `max_attempts`).
 4. A forbidden check is true, a postcondition is false, or no end state holds completely → `fail`.
 5. Otherwise → `pass`.
-A readback that can't happen raises `Blocked` → `blocked`, retried with backoff. A connection that breaks off, and an answer that is not JSON, count as that too. So does a check on a field the reader did not return: "must not be there" is not shown by not looking.
+A readback that can't happen raises `Blocked` → `blocked`, retried with backoff. A connection that breaks off, an answer that is not JSON, and one of another shape than the reader expects count as that too. So does a check on a field the reader did not return: "must not be there" is not shown by not looking.
 
 ## After the verdict
 A verdict is never edited. `verify recheck verify.db` reads the same records again, with the contract as it was stored, and adds an event:
@@ -76,7 +76,7 @@ A refund may be there because the agent made it, or because a person did. `attri
 
 ## Examples
 - Refund: `contracts/refund.full.stripe.json`. Charge succeeded; refund succeeded for the claimed amount, on the claimed charge; never two refunds.
-- Ticket solved: `contracts/ticket.solved.with_reply.zendesk.json`. Status solved and at least one public agent reply; not auto-closed.
+- Ticket solved: `contracts/ticket.solved.with_reply.zendesk.json`. Status solved, or closed as Zendesk does by itself some days later, and at least one public reply by an agent, not by somebody in CC; not auto-closed.
 - Deal closed: `contracts/deal.closed_won.hubspot.json`. Stage `closedwon`, claimed amount, linked to the claimed company.
 - Conversation closed: `contracts/conversation.closed_with_reply.intercom.json`. State `closed`, at least one admin or bot comment; not snoozed.
 - Shopify refund: `contracts/refund.issued.shopify.json`. Claimed refund on the order, transactions sum to the claimed amount, all `REFUND`/`SUCCESS`; never more than one refund on the order.

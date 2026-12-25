@@ -439,7 +439,8 @@ class WhatTheThirdReviewFound(Base):
     def test_zendesk_comments(self):
         from verify import zendesk
         ticket, told = {"ticket": {"status": "solved", "requester_id": 1, "tags": []}}, {"public": True, "author_id": 2, "body": "refund sent"}
-        def read(st, sc, comments): return zendesk.make_reader(lambda _m, path: (sc, comments) if "comments" in path else (st, ticket if st == 200 else {}))(None, {"ticket": 5})[0]
+        people = [{"id": 1, "role": "end-user"}, {"id": 2, "role": "agent"}]
+        def read(st, sc, comments): return zendesk.make_reader(lambda _m, path: (sc, {"users": people, **comments}) if "comments" in path else (st, ticket if st == 200 else {}))(None, {"ticket": 5})[0]
         self.assertEqual(read(200, 200, {"comments": [told]})["ticket.last_public_reply"], "refund sent"); self.assertIsNone(read(200, 200, {"comments": []})["ticket.last_public_reply"])
         for more in ({"next_page": "x"}, {"meta": {"has_more": True}}):
             part = read(200, 200, {"comments": [told], **more}); self.assertNotIn("ticket.last_public_reply", part); self.assertNotIn("ticket.public_agent_replies", part)
@@ -505,6 +506,54 @@ class WhatTheFourthReviewFound(Base):
         def said(op, value, group="postconditions"): return any("is optional" in t for _, t in trial.lint({**make(source={**make()["source"], "optional": ["r.x"]}), group: [{"path": "r.x", "op": op, "value": value}]}))
         self.assertEqual([said("absent", None), said("ne", "failed"), said("eq", None), said("in", [None, "a"]), said("eq", "a"), said("ne", None), said("in", ["a"]), said("gt", 5)], [True] * 4 + [False] * 4)
         self.assertEqual([said("eq", "failed", "forbidden"), said("in", ["a"], "forbidden"), said("absent", None, "forbidden"), said("ne", "a", "forbidden")], [True, True, False, False])
+
+
+class WhatTheFifthReviewFound(Base):
+    def test_who_answered_in_zendesk(self):
+        from verify import zendesk
+        c = contract.load(os.path.join(ROOT, "contracts/ticket.solved.with_reply.zendesk.json")); self.assertEqual({k: c[k] for k in zendesk.CONTRACT}, zendesk.CONTRACT)
+        people, asked = [{"id": 1, "role": "end-user"}, {"id": 2, "role": "agent"}, {"id": 3, "role": "end-user"}, {"id": 4, "role": "admin"}, {"id": 5}], []
+        def said(*authors, status="solved", users=people, public=True):
+            def http(_m, path):
+                asked.append(path)
+                if "comments" not in path: return 200, {"ticket": {"status": status, "requester_id": 1, "tags": []}}
+                return 200, {"comments": [{"public": public, "author_id": a, "body": f"from {a}"} for a in (1, *authors)], **({} if users is None else {"users": users})}
+            read = zendesk.make_reader(http)
+            return run(Ledger(":memory:"), None, {"ticket": 7}, {**c, "settle_window_s": 0, "max_attempts": 1}, read)["verdict"], read(None, {"ticket": 7})[0].get("ticket.last_public_reply", "not read")
+        self.assertEqual(said(3), ("fail", None))                # a colleague in CC asks what is going on
+        self.assertEqual([said(2), said(4), said(3, 2, 3)], [("pass", "from 2"), ("pass", "from 4"), ("pass", "from 2")]); self.assertEqual([said(2, public=False), said()], [("fail", None)] * 2)
+        for who in (5, -1, None): self.assertEqual(said(2, who), ("blocked", "not read"), who)
+        self.assertEqual(said(2, users=None), ("blocked", "not read")); self.assertIn("/tickets/7/comments.json?include=users", asked)
+        self.assertEqual([said(2, status=s)[0] for s in ("closed", "open", "pending")], ["pass", "fail", "fail"])
+
+    def test_a_late_record_is_not_called_inapplicable(self):
+        c = make(preconditions=[{"path": "r.company", "op": "eq", "value": "77"}], scope=[*make()["scope"], "r.company"])
+        self.world.fields = {**dict.fromkeys(GOOD), "r.found": None, "r.company": None}; r = self.go(c); self.assertEqual(r["verdict"], "not_observed")
+        self.world.fields = {**GOOD, "r.company": "77"}; self.assertEqual(self.again(r)["type"], "late_arrival")
+        self.world.fields = {**GOOD, "r.company": "78"}; self.assertEqual(self.go(c)["verdict"], "inapplicable")
+        other = make(version="2", preconditions=[{"path": "c.state", "op": "eq", "value": "paid"}], scope=[*make()["scope"], "c.state"])
+        self.world.fields = {**dict.fromkeys(GOOD), "c.state": "open"}; self.assertEqual(self.go(other)["verdict"], "inapplicable")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root may write anywhere")
+    def test_an_old_ledger_that_may_only_be_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, out = os.path.join(d, "old.db"), os.path.join(d, "audit.jsonl")
+            led = Ledger(p); run(led, None, CLAIM, make(), self.world); led.db.execute("DROP INDEX event_run"); led.db.commit(); led.db.close(); os.chmod(p, 0o444)
+            def quiet(*a):
+                with contextlib.redirect_stdout(io.StringIO()): return cli.main(list(a))
+            self.assertEqual([quiet("ledger", p), quiet("report", p), quiet("ledger", "export", p, out)], [0, 0, 0])
+            with open(out) as f: before = f.read()
+            with mock.patch("verify.cli.Ledger", side_effect=sqlite3.OperationalError("no")), self.assertRaises(sqlite3.OperationalError): quiet("ledger", "export", p, out)
+            with open(out) as f: self.assertEqual(f.read(), before)
+
+    def test_free_text_under_names_that_mean_something_now(self):
+        for k, v in (("attribution", "request id"), ("attribution", {"by": "agent"}), ("attribution", {"method": "causal"}), ("attribution", {"checks": []}), ("attribution", ["method", "checks"]), ("attribution", "method of checks"), ("any_of", "either"), ("any_of", ["a"]), ("any_of", [{"checks": []}]), ("any_of", [{"name": "a"}]),
+                     ("stable_for_s", "a day"), ("stable_for_s", True), ("pii_fields", {"a": 1}), ("pii_fields", 3)):
+            led = Ledger(":memory:"); r = run(led, None, CLAIM, make(), self.world); body = json.loads(led.db.execute("SELECT body_json FROM contract").fetchone()[0])
+            led.db.execute("UPDATE contract SET body_json = ?", (json.dumps({**body, k: v}),)); self.assertEqual(after.recheck(led, r["run_id"], self.world)["type"], "reconfirmed", (k, v)); after.report(led)
+            self.assertEqual(traces.never_verified(led, []), []); self.assertNotIn(k, core.stored_contract(json.dumps({**body, k: v})))
+        kept = core.stored_contract(json.dumps(make(any_of=[{"name": "a", "checks": []}], stable_for_s=5, pii_fields=["r.x"], attribution={"method": "causal", "checks": []})))
+        self.assertLessEqual({"any_of", "stable_for_s", "pii_fields", "attribution"}, set(kept))
 
 
 class AgainstTheDocs(unittest.TestCase):
@@ -800,9 +849,21 @@ class CommandLine(unittest.TestCase):
             if claim["id"] == answer.get("odd"): return None.get("secret-host")
             return dict(GOOD), "{}"
         self.world = world; answer["odd"] = "2"; code, out, _ = self.cli("check-batch", self.c, p, "--ledger", self.led)
-        self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["pass", "error", "pass"])); self.assertIn("AttributeError", out); self.assertNotIn("secret", out)
-        answer["odd"] = "1"; code, out, _ = self.cli("recheck", self.led); self.assertEqual((code, [json.loads(x)["type"] for x in out.splitlines()]), (1, ["not_read", "reconfirmed"]))
+        self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["pass", "blocked", "pass"])); self.assertIn("AttributeError", out); self.assertNotIn("secret", out)
+        answer["odd"] = "1"; code, out, _ = self.cli("recheck", self.led); self.assertEqual((code, [json.loads(x)["type"] for x in out.splitlines()]), (1, ["recheck_blocked", "late_arrival", "reconfirmed"]))
+        self.assertEqual(json.loads(self.cli("report", self.led)[1])["could_not_be_read_again"], 1)
+    def test_a_mistake_in_a_reader_does_not_stop_the_others(self):
+        p, right = self.put("b.jsonl", [CLAIM, {**CLAIM, "id": "2"}, {**CLAIM, "id": "3"}], True), []
+        def world(_s, claim): return (dict(GOOD), "{}") if right or claim["id"] != "2" else 1 / 0
+        self.world = world; code, out, _ = self.cli("check-batch", self.c, p, "--ledger", self.led); self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["pass", "error", "pass"])); self.assertIn("ZeroDivisionError", out)
+        self.world = lambda *_: 1 / 0; code, out, _ = self.cli("recheck", self.led); self.assertEqual((code, [json.loads(x)["type"] for x in out.splitlines()]), (1, ["not_read"] * 2))
         with mock.patch("verify.cli.run", side_effect=sqlite3.OperationalError("disk full")), self.assertRaises(sqlite3.OperationalError): self.cli("check-batch", self.c, p, "--ledger", self.led)
+    def test_a_folder_nobody_can_write_to(self):
+        p = self.put("b.jsonl", [CLAIM], True); self.cli("check", self.c, self.claim, "--ledger", self.led); runs = self.cli("ledger", self.led)[1]
+        for a in (("check", self.c, self.claim, "--ledger", self.led), ("check-batch", self.c, p, "--ledger", self.led), ("recheck", self.led)):
+            code, _, err = self.cli(*a, "--raw", self.c); self.assertEqual(code, 2, a); self.assertIn("cannot write to", err)
+        with mock.patch("os.access", return_value=False): self.assertEqual(self.cli("check", self.c, self.claim, "--ledger", self.led, "--raw", self.d)[0], 2)
+        self.assertEqual(self.cli("ledger", self.led)[1], runs)
     def test_register_first(self):
         self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("register", self.c, "--ledger", self.led)[0], 0)
         self.assertEqual(self.cli("register", self.put("d.json", make()), "--ledger", self.led)[0], 2)           # same version, another body

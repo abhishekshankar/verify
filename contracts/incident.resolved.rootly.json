@@ -29,8 +29,8 @@
     },
     {
       "path": "incident.status",
-      "op": "eq",
-      "value": "resolved"
+      "op": "in",
+      "value": ["resolved", "closed"]
     },
     {
       "path": "incident.resolved_at",

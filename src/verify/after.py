@@ -14,7 +14,7 @@ What holds now is worked out from these events.
 """
 import json, math
 from datetime import datetime, timedelta, timezone
-from .core import checks, read_and_judge, shared_credential
+from .core import checks, read_and_judge, shared_credential, stored_contract
 
 CHANGES = ("reconfirmed", "late_arrival", "reversal", "restored", "changed", "correction")
 
@@ -38,7 +38,7 @@ def standing(ledger, run_ids=None):
                                 FROM verdict v JOIN run r ON r.run_id = v.run_id JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version {'WHERE v.run_id = ?' if one else ''} ORDER BY v.final_event_seq""", (one,) if one else ()).fetchall()
     for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
-        contract, now, since, last, why, history, blocked, acks, final, state = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None
+        contract, now, since, last, why, history, blocked, acks, final, state = stored_contract(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None
         attribution, held_before = None, verdict in ("pass", "fail")   # before 0.6 the ledger did not say so, but these are only given once the preconditions held
         for type_, at, p in events.get(run_id, []):
             held_before = held_before or p.get("preconditions_held", False)
@@ -89,7 +89,7 @@ def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None
         if was == "inapplicable": raise ValueError(f"run {run_id} was inapplicable: the action should not have run, so there is no effect to look for again")
         earlier = {before[0]["verdict"], *(x for h in history for x in (h["was"], h["now"]))}
         claim = ledger.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'action_claimed' ORDER BY seq LIMIT 1", (run_id,)).fetchone()[0]
-        contract = json.loads(stored[0])
+        contract = stored_contract(stored[0])
         r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), contract, reader, again=True, pre_held=before[0]["preconditions_held"], raw_dir=raw_dir)
         now = r["verdict"]
         said = {k: r[k] for k in ("end_state", "attribution", "preconditions_held") if k in r}

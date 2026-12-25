@@ -91,8 +91,17 @@ def checks(contract):
         for i, c in enumerate(contract.get(g, [])): yield f"{g}[{i}]", c
     for i, state in enumerate(contract.get("any_of", [])):
         for j, c in enumerate(state["checks"]): yield f"any_of[{i}].checks[{j}]", c
-    a = contract.get("attribution")                              # before 0.6 anything could stand here, and was not looked at
-    for i, c in enumerate(a.get("checks", []) if isinstance(a, dict) else []): yield f"attribution.checks[{i}]", c
+    for i, c in enumerate(contract.get("attribution", {}).get("checks", [])): yield f"attribution.checks[{i}]", c
+
+def stored_contract(body):
+    """A contract as a ledger holds it. Before 0.6 anything could stand under the names that mean something now, and nobody looked at it."""
+    c = json.loads(body)
+    a, states, stable = c.get("attribution"), c.get("any_of"), c.get("stable_for_s")
+    if not (isinstance(a, dict) and "method" in a and isinstance(a.get("checks"), list)): c.pop("attribution", None)
+    if not (isinstance(states, list) and all(isinstance(s, dict) and "name" in s and isinstance(s.get("checks"), list) for s in states)): c.pop("any_of", None)
+    if isinstance(stable, bool) or not isinstance(stable, (int, float)): c.pop("stable_for_s", None)
+    if not isinstance(c.get("pii_fields"), list): c.pop("pii_fields", None)
+    return c
 
 def url_id(v):
     """An id from a claim, as one piece of a URL. The actor writes the claim: "123?archived=true" is a question of its own."""
@@ -110,13 +119,16 @@ def read_subject(contract, fields):
     """Blocked when a reader returned something, but not the field that says whether the record is there."""
     if fields and subject_field(contract) not in fields: raise Blocked(f"{subject_field(contract)} was not read, so nobody knows whether the record is there (the contract's subject_present)")
 
+def _of_subject(contract, path):
+    """Is this a field of the record the contract is about? Without a dot in both names nobody can tell, so yes."""
+    own = subject_field(contract).split(".")
+    return len(own) == 1 or "." not in path or path.split(".")[0] == own[0]
+
 def preconditions_held(contract, fields, claim):
     """Did this readback see every precondition hold? A field nobody read, or one that cannot be compared, does not show it, and
     neither does a record that is not there: its empty fields are not "not refunded yet"."""
-    there, own = bool(fields.get(subject_field(contract))), subject_field(contract).split(".")
-    def seen(path):
-        if there or path not in fields: return path in fields
-        return fields[path] is not None and len(own) > 1 and "." in path and path.split(".")[0] != own[0]   # of another record, that says something
+    there = fields.get(subject_field(contract))
+    def seen(path): return path in fields and (there or (fields[path] is not None and not _of_subject(contract, path)))
     try: return all(seen(c["path"]) and bool(OPS[c["op"]](fields[c["path"]], resolve(c.get("value"), claim))) for c in contract["preconditions"])
     except TypeError: return False
 
@@ -144,7 +156,8 @@ def judge(contract, fields, claim, pre_held=False):
     def absent(): return result("not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"])
     read_subject(contract, fields)
     if not pre_held:
-        pre = [c for c, wrong in run(contract.get("preconditions", [])) if wrong]
+        there = fields.get(subject_field(contract))              # a record that is not there says nothing about itself: it may just be late
+        pre = [c for c, wrong in run([c for c in contract.get("preconditions", []) if there or not _of_subject(contract, c["path"])]) if wrong]
         if pre: return result("inapplicable", "L0", [f"precondition {c['path']}={show(c, fields.get(c['path']))}" for c in pre])
     else:
         for c in contract.get("preconditions", []):
@@ -187,7 +200,6 @@ CREATE TABLE IF NOT EXISTS event(seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id T
 CREATE TABLE IF NOT EXISTS verdict(run_id TEXT PRIMARY KEY, verdict TEXT NOT NULL
   CHECK (verdict IN ('pass','fail','inapplicable','not_observed','blocked')),
   level_reached TEXT NOT NULL, independence TEXT NOT NULL, reasons_json TEXT NOT NULL, final_event_seq INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS event_run ON event(run_id);
 """
 
 class Ledger:
@@ -195,6 +207,8 @@ class Ledger:
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL"); self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(LEDGER_SQL)
+        try: self.db.execute("CREATE INDEX IF NOT EXISTS event_run ON event(run_id)")
+        except sqlite3.OperationalError: pass                    # an older ledger that may only be read: slower, and no reason to refuse it
 
     def _begin_writer(self):
         """Reserve the write lock before reading the chain head, unless a transaction is already active
@@ -409,7 +423,7 @@ def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=Fals
             r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
             continue
         except BadClaim: raise
-        except (OSError, http.client.HTTPException, ValueError) as e:   # a line that breaks off, a page that is no JSON, an id no URL can hold
+        except (OSError, http.client.HTTPException, ValueError, LookupError, AttributeError, TypeError) as e:   # a line that breaks off, a page that is no JSON, JSON of another shape
             why = f"no usable answer from the system of record ({type(e).__name__})"   # the message itself can hold the host
             ledger.event(run_id, "readback_blocked", {"error": why, "retry_after": None})
             wait = min(max(1, wait) * 2 ** attempt, 60)

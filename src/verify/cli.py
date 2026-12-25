@@ -64,7 +64,14 @@ def check(contract_path, claim_path, ledger_path="verify.db", raw_dir=None):
     return 0 if r["verdict"] == "pass" else 1
 
 
-BROKE = "the reader could not use what the system of record sent ({}). The others go on"   # the message itself can hold data
+BROKE = "stopped by {}, so this look gave no answer. The others go on"   # the message itself can hold data
+
+def cannot_keep(folder):
+    """Say so before anything is read, when --raw names a folder nobody can write to."""
+    try: os.makedirs(folder, mode=0o700, exist_ok=True); fine = os.access(folder, os.W_OK | os.X_OK)
+    except OSError: fine = False
+    if not fine: print(f"error: cannot write to {folder}", file=sys.stderr)
+    return not fine
 
 def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None, raw_dir=None):
     c = contract.load(contract_path)
@@ -226,6 +233,7 @@ def later(a):
     if name == "recheck":
         if "days" in o and not o["days"].isdigit(): return None
         if "correction" in o and (len(o.get("run", [])) != 1 or not o["correction"].strip()): print("error: a correction is about one run and says why: --run ID --correction WHY", file=sys.stderr); return 2
+        if "raw" in o and cannot_keep(o["raw"]): return 2
         return recheck(first, o.get("run"), int(o["days"]) if "days" in o else None, "due" in o, o.get("correction"), o.get("raw"))
     if name == "report":
         led = Ledger(first)
@@ -266,8 +274,9 @@ def main(argv=None):
     for at, old in ((2, a[:2] == ["ledger", "export"] and len(a) in (3, 4)), (1, a[:1] == ["ledger"] and len(a) == 2), (1, a[:1] == ["push"] and len(a) == 4)):
         if old and not os.path.exists(a[at]): print(f"error: no ledger at {a[at]}", file=sys.stderr); return 2
     if a[:2] == ["ledger", "export"] and len(a) in (3, 4):
+        led = Ledger(a[2])                                       # first: an export that is there stays when this fails
         out = open(a[3], "w") if len(a) == 4 else sys.stdout
-        head = Ledger(a[2]).export(out)
+        head = led.export(out)
         if out is not sys.stdout: out.close(); print(f"chain head {head}")
         return 0
     if a[:2] == ["ledger", "verify"] and len(a) == 3:
@@ -281,6 +290,7 @@ def main(argv=None):
     if a[:1] in (["check"], ["check-batch"]):
         parsed = options(a[1:], ("ledger", "raw"))
         if parsed and len(parsed[0]) == 2:
+            if "raw" in parsed[1] and cannot_keep(parsed[1]["raw"]): return 2
             return {"check": check, "check-batch": check_batch}[a[0]](*parsed[0], ledger_path=parsed[1].get("ledger", "verify.db"), raw_dir=parsed[1].get("raw"))
     if a[:1] and a[0] in ("recheck", "report", "ack", "register", "lint", "try", "backtest", "traces"):
         code = later(a)

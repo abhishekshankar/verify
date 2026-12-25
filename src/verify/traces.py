@@ -13,7 +13,7 @@ import base64, hashlib, json, re
 from collections import Counter
 from datetime import datetime, timezone
 from .after import CHANGES
-from .core import claim_fields
+from .core import claim_fields, stored_contract
 from .rest import ABSENT, point
 
 
@@ -219,7 +219,7 @@ def never_verified(ledger, found):
     for p, body in ledger.db.execute(f"""SELECT e.payload_json, c.body_json FROM event e JOIN verdict v ON v.run_id = e.run_id JOIN run r ON r.run_id = e.run_id
                                       JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version WHERE e.type = 'action_claimed'
                                       AND (v.verdict != 'blocked' OR EXISTS (SELECT 1 FROM event x WHERE x.run_id = e.run_id AND x.type IN ({','.join('?' * len(CHANGES))})))""", CHANGES):
-        c = json.loads(p); t = _dict(c.get("trace")); key = tuple(t.get(k) for k in ("system", "trace", "id"))
-        if all(isinstance(k, str) for k in key): seen.setdefault(key, []).append({k: v for k, v in c.items() if k in claim_fields(json.loads(body))})
+        c, used = json.loads(p), claim_fields(stored_contract(body)); t = _dict(c.get("trace")); key = tuple(t.get(k) for k in ("system", "trace", "id"))
+        if all(isinstance(k, str) for k in key): seen.setdefault(key, []).append({k: v for k, v in c.items() if k in used})
     def same(a, b): return all(k in a and json.dumps(a[k]) == json.dumps(v) for k, v in b.items() if k not in ("actor", "acted_at", "trace"))
     return [f for f in found if not any(same(c, f) for c in seen.get(tuple(f["trace"][k] for k in ("system", "trace", "id")), []))]

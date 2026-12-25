@@ -61,7 +61,7 @@ TEMPLATES = {
                    {"actor": "sre-agent", "incident": "01FDAG4SAP5TYPT98WGR2N7W91"}),
     # docs.rootly.com/api-reference/incidents/retrieves-an-incident. The status is a free text there, so the date is checked as well.
     "rootly": (_contract("incident.resolved.rootly", "sre", "incident:{incident}", {"incident.exists": "", "incident.id": "/data/id", "incident.status": "/data/attributes/status", "incident.resolved_at": "/data/attributes/resolved_at"},
-                         [{"path": "incident.id", "op": "eq", "value": "{incident}"}, {"path": "incident.status", "op": "eq", "value": "resolved"}, {"path": "incident.resolved_at", "op": "exists"}],
+                         [{"path": "incident.id", "op": "eq", "value": "{incident}"}, {"path": "incident.status", "op": "in", "value": ["resolved", "closed"]}, {"path": "incident.resolved_at", "op": "exists"}],
                          "https://{env:ROOTLY_VERIFY_HOST}/v1/incidents/{incident}", {"env": "ROOTLY_VERIFY_TOKEN"}, optional=["incident.resolved_at"]),
                {"actor": "sre-agent", "incident": "a1b2c3d4-0000-4000-8000-000000000000"}),
     # developers.google.com/workspace/sheets/api/reference/rest/v4/spreadsheets.values/get (an empty cell has no values)

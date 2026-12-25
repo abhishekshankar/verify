@@ -14,10 +14,10 @@ import os, sys, tempfile, json, base64, urllib.request, urllib.error
 from .core import Blocked, Ledger, url_id, verify
 
 CONTRACT = {
-    "id": "ticket.solved.with_reply.zendesk", "version": "1.0.0", "owner": "support-ops",
+    "id": "ticket.solved.with_reply.zendesk", "version": "1.1.0", "owner": "support-ops",
     "target_system": "zendesk", "subject_ref": "ticket:{ticket}", "subject_present": "ticket.exists",
     "preconditions":  [],
-    "postconditions": [{"path": "ticket.status", "op": "eq", "value": "solved"},
+    "postconditions": [{"path": "ticket.status", "op": "in", "value": ["solved", "closed"]},
                        {"path": "ticket.public_agent_replies", "op": "gt", "value": 0}],
     "forbidden":      [{"path": "ticket.auto_closed_tag", "op": "eq", "value": True}],
     "required_level": "L2", "settle_window_s": 1.0, "max_attempts": 3,
@@ -59,15 +59,16 @@ def setup_tickets(http):
 def make_reader(http):
     def reader(_unused, claim):
         st, t = http("GET", f"/tickets/{url_id(claim['ticket'])}.json")
-        sc, c = http("GET", f"/tickets/{url_id(claim['ticket'])}/comments.json")
+        sc, c = http("GET", f"/tickets/{url_id(claim['ticket'])}/comments.json?include=users")
         answer = json.dumps({"ticket": t, "comments": c}, sort_keys=True)
         t = t.get("ticket", {}) if st == 200 else {}
-        submitter = t.get("requester_id")
-        told = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != submitter] if sc == 200 else []
-        more = sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))
+        role = {u["id"]: u.get("role") for u in c.get("users") or []}
+        public = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != t.get("requester_id")] if sc == 200 else []
+        told = [x for x in public if role.get(x.get("author_id")) in ("agent", "admin")]   # a colleague of the customer, in CC, writes public comments too
+        unread = (sc != 200 and st == 200) or (sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))) or any(role.get(x.get("author_id")) is None for x in public)
         raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"), "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
-               **({} if more or (sc != 200 and st == 200) else {"ticket.public_agent_replies": len(told)}),   # comments nobody could read, or not all of them, are not "none"
-               **({} if more or (sc != 200 and st == 200) else {"ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told; on a later page it is not read, and a check on it blocks
+               **({} if unread else {"ticket.public_agent_replies": len(told),   # comments nobody could read, not all of them, or of nobody knows whom: that is not "none"
+                                     "ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told
         return raw, answer
     return reader
 
@@ -100,7 +101,7 @@ def fake_zendesk():
         if method != "GET": raise Blocked("zendesk HTTP 403: read scope")
         tid = int(path.split("/")[2].split(".")[0]); t = db.get(tid)
         if not t: return 404, {}
-        return (200, {"comments": t["comments"]}) if "comments" in path else (200, {"ticket": t})
+        return (200, {"comments": t["comments"], "users": [{"id": 1, "role": "end-user"}, {"id": 2, "role": "agent"}]}) if "comments" in path else (200, {"ticket": t})
     return agent, reader
 
 def check():

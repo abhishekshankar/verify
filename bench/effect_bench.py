@@ -43,7 +43,7 @@ def ticket(status="solved", public=True, reply="Your refund of $50 is on its way
 def zendesk_get(state):
     def http(_method, path):
         if state == DOWN: raise Blocked("zendesk unreachable")
-        return 200, {"comments": state["comments"]} if path.endswith("comments.json") else {"ticket": state["ticket"]}
+        return 200, {"comments": state["comments"], "users": [{"id": 1, "role": "end-user"}, {"id": 9, "role": "agent"}]} if "comments.json" in path else {"ticket": state["ticket"]}
     return zendesk.make_reader(http)
 
 

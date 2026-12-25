@@ -35,6 +35,7 @@ A folder with `package.json`, `contract.json`, `behaviour.json`, a program that 
 ## Limits
 
 - Verify checks what its package asks, not every sentence of the assignment. A criterion about words, such as "a comment says what this covers", is for the person who decides.
+- The box gets the bytes that are committed. A project whose tests rely on what `.gitattributes` does at checkout, such as other line ends, does not get that here and can fail.
 - The search for new ways out is a list of names, not a proof. Changed code shares a process with the tests and the examples that call it. Code that finds another way to
   notice that it is being examined can behave well there and badly elsewhere. The answer to that is a person who reads the diff before deciding; Verify keeps it complete and visible.
 - The ledger shows changes and missing entries, but cannot prevent someone with write access to it from forging a new one. Keep the verdict's `ledgerHead` elsewhere too.

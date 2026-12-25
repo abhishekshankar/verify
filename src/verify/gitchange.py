@@ -65,8 +65,9 @@ def contract_sha256(c): return sha256(json.dumps(c, sort_keys=True).encode())   
 
 def load_package(package):
     p = Path(package)
-    c = _contract.load(str(p / "contract.json"))
-    return json.loads((p / "package.json").read_text()), c, json.loads((p / "behaviour.json").read_text()), f"{c['id']}@{c['version']}"
+    c, cfg = _contract.load(str(p / "contract.json")), json.loads((p / "package.json").read_text())
+    if len({x["id"] for x in cfg["commands"]}) < len(cfg["commands"]): raise ValueError("two commands of the package have the same id")
+    return cfg, c, json.loads((p / "behaviour.json").read_text()), f"{c['id']}@{c['version']}"
 
 
 # ---------------- git: a repository of our own ----------------
@@ -226,7 +227,8 @@ def judge(q, a):
     if "expect" in q and not same(v, q["expect"]): return f"gave {json.dumps(v)[:160]}"
     if "one_of" in q and not any(same(v, x) for x in q["one_of"]): return f"gave {json.dumps(v)[:160]}"
     shown = [json.dumps([a["value"], a.get("output", "")]), *texts([a["value"], a.get("output", "")])]
-    return next((f"let {m!r} through" for m in q["absent"] if any(m in t for t in shown)), None)
+    forms = lambda m: {m, json.dumps(m)[1:-1], json.dumps(m, ensure_ascii=False)[1:-1]}      # an output can be JSON itself
+    return next((f"let {m!r} through" for m in q["absent"] if any(w in t for w in forms(m) for t in shown)), None)
 
 
 # ---------------- the reader ----------------
@@ -262,7 +264,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             ids = {"scope", "integrity", "suite", "added-tests", "behaviour", *(x["id"] for x in cfg["commands"])}
             raw["checks_unknown"] = sorted(set(e["tests"]["required"]) - ids)
             f["checks_unknown"] = len(raw["checks_unknown"])
-            [(x["path"] + x["change"], x["sha256"]) for x in c["files"]], [x["path"] + x["change"] for x in e["files"]]
+            [("".join((x["path"], x["change"])), x["sha256"]) for x in c["files"]], ["".join((x["path"], x["change"])) for x in e["files"]]      # texts, or a TypeError
             f["documents_ok"] = _documents(claim)
         except (KeyError, TypeError, ValueError, AttributeError): pass
         if not (f["documents_ok"] and f["package_ok"] and f["authorization_current"]): return
@@ -278,6 +280,8 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
             reach(b, repo, base, rev, f, raw)
             if not f["capabilities_added"]: run(b, repo, e, base, rev, f, raw)      # code that is out of bounds is read, never run
 
+    def listed(files): return sorted(json.dumps([x["path"], x["change"], x["sha256"]]) for x in files)      # as text: the candidate may put anything there
+
     def scope(repo, e, c, base, rev, f, raw):
         pub = _run([x.format(repository=e["repository"]["name"], base=base) for x in cfg["published"]], text=True, timeout=cfg.get("publishedSeconds", 120))
         if pub.returncode: raise Blocked("cannot ask the public repository about the base revision")
@@ -289,7 +293,7 @@ def make_reader(package, source, box=None, evidence=None, label="verify.box"):
         f["files_unexpected"], f["files_missing"] = len(have - want), len(want - have)
         f["modes_ok"] = all(x["mode_ok"] for x in got)
         f["manifest_ok"] = (_out(repo, "rev-parse", rev + "^{tree}").decode().strip() == c["tree"] and
-                            sorted((x["path"], x["change"], x["sha256"]) for x in got) == sorted((x["path"], x["change"], x["sha256"]) for x in c["files"]))
+                            listed(got) == listed(c["files"]))
         raw["protected_changed"] = [x["path"] for x in got if x["change"] != "add" and any(fnmatch.fnmatchcase(x["path"], p) for p in cfg["protected"])]
         built = {p: sha256(text(repo, base, p) or b"") for p in cfg["box"]["builtFrom"]}
         if built != cfg["box"]["builtFrom"]: raise Blocked("the container image was built for other package files than this base has")
@@ -380,7 +384,7 @@ def check(package, source, assignment, candidate, ledger, box=None, actor="imple
     """Verify one candidate. One check at a time per ledger, so two callers cannot race each other or overload the machine."""
     ledger = Path(ledger).resolve()
     ledger.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(ledger.with_suffix(".lock"), "w") as lock:
+    with open(ledger.with_name(ledger.name + ".lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         c = load_package(package)[1]
         claim = {"actor": actor, "assignment": assignment, "candidate": candidate, "assignmentSha256": digest(assignment), "candidateSha256": digest(candidate),
@@ -402,14 +406,14 @@ def read(ledger, candidate_sha256):
         for rid, body in db.execute("SELECT run_id, payload_json FROM event WHERE type='action_claimed' ORDER BY seq DESC"):
             claim = json.loads(body)
             if claim.get("candidateSha256") == candidate_sha256: run = rid; break
-        row = run and db.execute("SELECT v.verdict, v.reasons_json, e.hash, e.at, r.contract_id, r.contract_version, c.body_hash, e.payload_json, c.body_json FROM verdict v JOIN event e ON e.seq=v.final_event_seq "
+        row = run and db.execute("SELECT v.verdict, v.reasons_json, e.hash, e.at, r.contract_id, r.contract_version, c.body_hash, e.payload_json, c.body_json, e.run_id, e.type FROM verdict v JOIN event e ON e.seq=v.final_event_seq "
                                  "JOIN run r ON r.run_id=v.run_id JOIN contract c ON c.id=r.contract_id AND c.version=r.contract_version WHERE v.run_id=?", (run,)).fetchone()
         if not row: return None
-        v, reasons, head, at, cid, cver, chash, final, cbody = row
+        v, reasons, head, at, cid, cver, chash, final, cbody, *own = row
         written, there = db.execute("SELECT seq FROM sqlite_sequence WHERE name='event'").fetchone()[0], db.execute("SELECT count(*), max(seq) FROM event").fetchone()
         proof = [x for x, in db.execute("SELECT evidence_hash FROM event WHERE run_id=? AND type='readback_observed'", (run,))]
         kept = lambda h: (q := Path(ledger).resolve().parent / "evidence" / f"{h}.json").is_file() and sha256(q.read_bytes()) == h
-        intact = (led.verify_chain() and there == (written, written) and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and
+        intact = (led.verify_chain() and there == (written, written) and own == [run, "verdict_final"] and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and
                   digest(claim["candidate"]) == candidate_sha256 and sha256(cbody.encode()) == chash == claim.get("contractSha256") and
                   (v == "blocked" or bool(proof) and all(map(kept, proof))))
     return {"schema": VERDICT, "runId": run, "contract": f"{cid}@{cver}", "contractSha256": chash, "packageSha256": claim["packageSha256"],

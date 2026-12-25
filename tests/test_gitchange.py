@@ -162,6 +162,9 @@ class GitChangeTest(unittest.TestCase):
             "becomes a program": (f.documents(c({}, mode={"lib/clean.py": "100755"})), "FAIL", "modes_ok"),
             "becomes a link": (f.documents(c({"lib/clean.py": "../../etc/passwd"}, mode={"lib/clean.py": "120000"})), "FAIL", "modes_ok"),
             "manifest lies": (f.documents(self.good, claimed=[{"path": "lib/clean.py", "change": "modify", "sha256": "0" * 64}]), "FAIL", "manifest_ok"),
+            "manifest names a file twice": (f.documents(self.good, claimed=[{"path": "lib/clean.py", "change": "modify", "sha256": h} for h in (None, "0" * 64)]), "FAIL", "manifest_ok"),
+            "manifest of numbers": (f.documents(self.good, claimed=[{"path": 1, "change": 2, "sha256": None}]), "INCONCLUSIVE", "documents_ok"),
+            "adds a submodule": (f.documents(c({"vendor": "1"}, mode={"vendor": "160000"}), [*wide[::2], {"path": "vendor", "change": "add"}]), "FAIL", "modes_ok"),
             "commit does not exist": (f.documents("1" * 40), "INCONCLUSIVE", "not found"),
             "other verifier package": (f.documents(self.good, package="1" * 64), "INCONCLUSIVE", "package_ok"),
             "authorization expired": (f.documents(self.good, expires=past), "INCONCLUSIVE", "authorization_current"),
@@ -196,8 +199,8 @@ class GitChangeTest(unittest.TestCase):
         for x, y in ((self.f.base, a), (a, b)): self.assertEqual([c["mode_ok"] for c in G.changes(self.f.repo, x, y)], [False])
 
     def test_the_box_gets_exactly_the_committed_files(self):
-        files = {".gitattributes": "tests/test_hidden.py export-ignore\nlib/deep export-ignore\nlib/v.py export-subst\n*.txt text eol=crlf\nlib/i.py ident\nlib/e.py working-tree-encoding=UTF-16\n",
-                 "tests/test_hidden.py": "x = 1\n", "lib/deep/a.py": "y = 1\n", "lib/deep/.gitattributes": "a.py export-ignore\n", "lib/v.py": "v = '$Format:%H$'\n", "note.txt": "a\nb\n", "lib/i.py": "# $Id$\n", "lib/e.py": "z = 1\n"}
+        files = {".gitattributes": "[attr]hide export-ignore\\nlib/m.py hide\\ntests/test_hidden.py export-ignore\nlib/deep export-ignore\nlib/v.py export-subst\n*.txt text eol=crlf\nlib/i.py ident\nlib/e.py working-tree-encoding=UTF-16\n",
+                 "tests/test_hidden.py": "x = 1\n", "lib/deep/a.py": "y = 1\n", "lib/deep/.gitattributes": "a.py export-ignore\n", "lib/m.py": "m = 1\\n", "lib/v.py": "v = '$Format:%H$'\n", "note.txt": "a\nb\n", "lib/i.py": "# $Id$\n", "lib/e.py": "z = 1\n"}
         c = self.f.commit(self.f.base, files); r = self.f.dir / "raw"; r.mkdir(); self.assertEqual(G.fetch(r, str(self.f.repo), [c]), [])
         with tarfile.open(fileobj=io.BytesIO(G.tree(r, c))) as t: got = {m.name: t.extractfile(m).read() for m in t if m.isfile()}
         self.assertEqual(got, {n: G.text(r, c, n) for n in sh(self.f.repo, "git", "ls-tree", "-r", "--name-only", c).splitlines()})
@@ -206,7 +209,7 @@ class GitChangeTest(unittest.TestCase):
     def test_a_forbidden_text_is_found_however_it_is_written(self):
         for m in ("s\u00e9cret", 'say "x"', "a\nb", "back\\slash", "plain", "123"):
             q = {"args": [], "expect": {}, "absent": [m]}
-            for a in ({"value": {}, "output": f"<{m}>"}, {"value": [{"k": [m]}]}, {"value": {m: 1}}): self.assertIn("through", str(G.judge({"args": [], "absent": [m]}, {"args": [], **a})), (m, a))
+            for a in ({"value": {}, "output": f"<{m}>"}, {"value": [{"k": [m]}]}, {"value": {m: 1}}, {"value": 0, "output": json.dumps({"k": m})}, {"value": 0, "output": json.dumps({"k": m}, ensure_ascii=False)}): self.assertIn("through", str(G.judge({"args": [], "absent": [m]}, {"args": [], **a})), (m, a))
             self.assertIsNone(G.judge(q, {"args": [], "value": {}, "output": "nothing"}))
         self.assertIn("through", str(G.judge({"args": [], "absent": ["123"]}, {"args": [], "value": {"n": 51234}})))
 
@@ -217,12 +220,12 @@ class GitChangeTest(unittest.TestCase):
             on = {"image": "echo " + cfg["image"], "ps": ":", "run": "echo answer", "rm": ":", **on}
             (d / "docker").write_text("#!/bin/sh\ncase $1 in\n" + "".join(f"{k}) {v};;\n" for k, v in on.items()) + "esac\n"); (d / "docker").chmod(0o755)
         t = time.monotonic()
-        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin"}), mock.patch.object(G, "DOCKER_SECONDS", 1, create=True):
+        with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin"}), mock.patch.object(G, "DOCKER_SECONDS", 5):
             for name in ("image", "ps"):
-                fake(**{name: "exec sleep 20"})
+                fake(**{name: "exec sleep 90"})
                 with self.assertRaisesRegex(Blocked, "in time"): G.Box(cfg)
-            fake(rm="exec sleep 20"); self.assertEqual(G.Box(cfg)(b"", "x"), (0, b"answer\n"))      # the answer is there; the next check sweeps
-        self.assertLess(time.monotonic() - t, 15)
+            fake(rm="exec sleep 90"); self.assertEqual(G.Box(cfg)(b"", "x"), (0, b"answer\n"))      # the answer is there; the next check sweeps
+        self.assertLess(time.monotonic() - t, 80)
 
     def test_tag_is_not_a_commit(self):
         sh(self.f.repo, "git", "tag", "-f", "-a", "t1", "-m", "x", self.good); tag = sh(self.f.repo, "git", "rev-parse", "t1")
@@ -303,6 +306,25 @@ class GitChangeTest(unittest.TestCase):
         db = fresh("gone-evidence"); shutil.rmtree(db.parent / "evidence"); no(db)
         db = fresh("changed-evidence"); [p.write_text(p.read_text() + " ") for p in (db.parent / "evidence").iterdir()]; no(db)
         body = json.dumps({"id": "git.change"}); db = fresh("changed-contract"); sql(db, ("UPDATE contract SET body_json=?, body_hash=?", (body, G.sha256(body.encode())))); no(db)
+
+    def test_a_verdict_of_another_check_is_not_this_ones(self):
+        good = self.f.documents(self.good); bad = self.f.documents(self.f.commit(self.f.base, {"lib/clean.py": GOOD, "tests/test_route.py": NEW, "lib/extra.py": "x=1\n"}))
+        self.assertEqual([self.f.check(d, "borrowed")["result"] for d in (good, bad)], ["PASS", "FAIL"]); db = self.f.dir / "borrowed" / "verify.db"
+        c = sqlite3.connect(db); (v, why, seq), = c.execute("SELECT verdict, reasons_json, final_event_seq FROM verdict WHERE verdict='pass'").fetchall()
+        c.execute("UPDATE verdict SET verdict=?, reasons_json=?, final_event_seq=? WHERE verdict='fail'", (v, why, seq)); c.commit(); c.close()
+        r = G.read(db, G.digest(bad[1])); self.assertEqual((r["result"], r["chainIntact"]), ("INCONCLUSIVE", False))
+
+    def test_a_ledger_with_any_name_keeps_its_history(self):
+        docs = self.f.documents(self.f.commit(self.f.base, {"lib/extra.py": "x=1\n"})); db = self.f.dir / "named" / "audit.lock"
+        for _ in range(2): self.assertEqual(G.check(self.f.pkg, str(self.f.repo), *docs, db, box=LocalBox())["result"], "FAIL")
+        c = sqlite3.connect(db); self.assertEqual(c.execute("SELECT count(DISTINCT run_id) FROM run").fetchone()[0], 2); c.close()
+
+    def test_two_commands_with_one_name_are_refused(self):
+        old = self.f.cfg["commands"]
+        try:
+            self.f.cfg["commands"] = [{"id": "compile", "run": "false"}, *old]; self.f.save()
+            with self.assertRaisesRegex(ValueError, "same id"): self.f.check(self.f.documents(self.good), "double")
+        finally: self.f.cfg["commands"] = old; self.f.save()
 
     def test_blocked_check_keeps_what_it_saw(self):
         box = LocalBox(); n = []

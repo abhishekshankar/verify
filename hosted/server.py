@@ -55,6 +55,8 @@ def handle(store, method, path, query, headers, body, export_key, who=None):
     if not who: return _json(401, {"error": "missing or invalid API key"})
     tenant, reader = who
     if reader and not (method == "GET" and VERDICT_PATH.fullmatch(path)): res = _json(403, {"error": "this key can only read engineering verdicts"})
+    elif method == "POST" and path == "/v1/events" and headers.get("X-Verify-Publish") != "engineering" and engineering.claimed(body):
+        res = _json(400, {"error": "checks of an engineering candidate are sent with `verify engineering publish`, which looks at their evidence first; nothing was stored"})
     else: res = _route(store, tenant, method, path, query, body, export_key)
     store.log_access(tenant, method, path, res[0])
     return res

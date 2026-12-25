@@ -2,7 +2,8 @@
 
 Not on the server, so not checked by it: the evidence files (only that the record names their hashes) and the body of the contract
 (only that the claim names its hash). `verify engineering publish` checks both, where they are and for every finished check, before it
-sends anything. `verify push` does not: a tenant whose verdicts are read with reader keys is fed with `publish` only.
+sends anything. `verify push` does not, so the server takes no check of a candidate from it. That keeps a mistake out, not a lie: whoever
+holds the tenant's own key writes the tenant's record, and could name evidence that never was.
 A record that lost its newest events, or that never got them, looks like a shorter record: that cannot be seen here either."""
 import json, re
 from verify.gitchange import RESULT, VERDICT, digest
@@ -14,6 +15,14 @@ def _json(text):
     """What a stored text says; None when it is gone or is no JSON."""
     try: return json.loads(text)
     except (TypeError, ValueError, RecursionError): return None
+
+
+def claimed(body):
+    """Whether a request to store events brings the check of an engineering candidate."""
+    batch = _json(body)
+    events = batch.get("events") if isinstance(batch, dict) else None
+    return any(isinstance(claim := _json(e.get("payload_json")), dict) and "candidateSha256" in claim
+               for e in (events if isinstance(events, list) else []) if isinstance(e, dict) and e.get("type") == "action_claimed")
 
 
 def verdict(store, tenant, candidate):

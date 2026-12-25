@@ -22,13 +22,15 @@ Another product can then read the verdict from the hosted ledger with a key that
 - `read` runs first, here, where the evidence files and the contract are. Only a verdict with an intact chain is sent; FAIL and
   INCONCLUSIVE are sent too. Every other finished check in the ledger, also one that a newer check replaced, must be whole
   as well, or nothing is sent. The hosted ledger has neither the evidence nor the contract's body, and does not check them.
+  While a check is running on this ledger nothing is sent either.
 - The **whole** ledger is sent, not only this check: every assignment and candidate in it. One ledger belongs to one tenant.
 - Then the verdict is read back from the server. It must be the same document, or the command fails.
 - It may be repeated: what the server has is not sent again. If the sending breaks off, repeat it: until then the server has only the
   older part, and may answer with a verdict that a newer check has replaced. The same is true after every publish that was refused:
   the server keeps saying what it was told last. A ledger that is too large for one request is sent in parts. A single
   event above 5 MB is refused before anything is sent.
-- `verify push` sends without these checks. Do not use it for a tenant whose verdicts another product reads.
+- `verify push` sends without these checks, so the server answers 400 to a check of a candidate that comes that way and stores nothing
+  of that request. This keeps a mistake out. It does not make the record proof against its owner: whoever holds the tenant's key writes it.
 - Exit 0: published, the verdict is on standard output. 1: not published, or the server says something else. 2: wrong use, no usable key,
   or an address that is not https (http only for localhost). 3: there is no verdict.
 

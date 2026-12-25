@@ -198,7 +198,8 @@ class Fixture:
                     connection.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(row[0])))
         with self.admin("source") as connection:
             connection.execute("CREATE DATABASE verify OWNER verify_owner TEMPLATE template0 ENCODING 'UTF8'")
-        self.psql("source", "verify", (REPO / "hosted/schema.postgres.sql").read_text())
+        # The source of the cutover is older than reader_key, and check_source takes the seven reviewed tables only.
+        self.psql("source", "verify", (REPO / "hosted/schema.postgres.sql").read_text() + "\nDROP TABLE reader_key;\n")
 
     def stop(self):
         errors = []

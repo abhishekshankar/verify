@@ -1,6 +1,6 @@
 """Run from verify/:  PYTHONPATH=src:. python3 -m unittest hosted.test_hosted -v
 Against Postgres: set VERIFY_TEST_PG_DSN (a throwaway UTF8 database; its public schema is wiped per test)."""
-import contextlib, hashlib, hmac, io, json, os, sqlite3, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
+import contextlib, hashlib, hmac, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, threading, unittest, urllib.error, urllib.request
 from datetime import datetime, timedelta, timezone
 from unittest import mock
 from hosted.store import Store, chain_hash
@@ -177,16 +177,24 @@ class Hosted(unittest.TestCase):
 class Engineering(unittest.TestCase):
     """Reader keys, the verdict of one candidate, and `verify engineering publish`. A class of its own: lightsail/runtime_role_checks.py
     counts the tests of Hosted."""
-    setUp, tearDown, call, post = Hosted.setUp, Hosted.tearDown, Hosted.call, Hosted.post
+    call, post = Hosted.call, Hosted.post
+    def setUp(self): Hosted.setUp(self); self.sends(True)
+    def tearDown(self): self.sends(False); Hosted.tearDown(self)
+
+    def sends(self, as_publish):
+        """Whether the requests of this test are marked like those of `publish`, or are plain like those of `verify push`."""
+        opener = urllib.request.build_opener(); opener.addheaders += [("X-Verify-Publish", "engineering")] * as_publish
+        urllib.request.install_opener(opener)
+
     CONTRACT = contract.load(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "contracts", "git.change.json"))
 
-    def check(self, n=1, blocked=None, broken_off=False, text="", ledger="ledger.db", **facts):
+    def check(self, n=1, blocked=None, broken_off=False, text="", ledger="ledger.db", says=None, **facts):
         """One check of candidate n as verify.gitchange records it, without Git and containers. Returns (ledger, candidate sha256)."""
         a = {"schema": gitchange.ASSIGNMENT, "assignmentId": f"a-{n}", "objective": text,
              "engineering": {"tests": {"verifier": {"contract": f"{self.CONTRACT['id']}@{self.CONTRACT['version']}"}}}}
         c = {"schema": gitchange.CANDIDATE, "assignmentId": f"a-{n}", "assignmentSha256": gitchange.digest(a), "baseRevision": "b" * 40, "revision": f"{n:040x}"}
         claim = {"actor": "implementer", "assignment": a, "candidate": c, "assignmentSha256": gitchange.digest(a), "candidateSha256": gitchange.digest(c),
-                 "revision": c["revision"], "packageSha256": "c" * 64, "contractSha256": gitchange.contract_sha256(self.CONTRACT)}
+                 "revision": c["revision"], "packageSha256": "c" * 64, "contractSha256": gitchange.contract_sha256(self.CONTRACT), **(says or {})}
         good = {x["path"]: x["value"] if x["op"] == "eq" else 1 for g in ("preconditions", "postconditions") for x in self.CONTRACT[g]}
         def reader(_, claim):
             if broken_off: raise KeyboardInterrupt
@@ -400,6 +408,43 @@ class Engineering(unittest.TestCase):
             change("UPDATE verdict SET final_event_seq=? WHERE run_id=?", wrong, bad); refused(ledger, sha, bad)
         change("UPDATE verdict SET final_event_seq=? WHERE run_id=?", right, bad)
         self.check(3, broken_off=True); self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0)      # one that broke off says nothing
+
+    def test_publish_refuses_a_check_that_contradicts_itself(self):
+        named = {"schema": gitchange.ASSIGNMENT, "assignmentId": "a-2", "objective": "", "engineering": {"tests": {"verifier": {"contract": "other.contract@1"}}}}
+        for n, says in enumerate(({"candidateSha256": "d" * 64}, {"assignment": named}, {"assignment": 7}, {"candidate": None})):
+            name = f"odd{n}.db"; ledger, odd = self.check(2, ledger=name, says=says)
+            with contextlib.closing(sqlite3.connect(ledger)) as db: run, = db.execute("SELECT run_id FROM run").fetchone()
+            self.check(2, ledger=name); ledger, sha = self.check(1, ledger=name)               # newer checks hide nothing
+            self.assertEqual(gitchange.read(ledger, sha)["result"], "PASS")
+            code, out, err = self.publish(ledger, sha, "--to", self.base); self.assertEqual((code, out), (1, ""), says); self.assertIn(run, err)
+            self.assertEqual(self.call("GET", "/v1/verify-chain")[1]["events"], 0)
+
+    def test_nothing_is_sent_while_a_check_is_running(self):
+        import fcntl
+        ledger, sha = self.check(1)
+        with open(ledger + ".lock", "w") as lock:                                               # as gitchange.check holds it
+            fcntl.flock(lock, fcntl.LOCK_EX); code, out, err = self.publish(ledger, sha, "--to", self.base)
+        self.assertEqual((code, out), (1, "")); self.assertIn("a check is running", err); self.assertEqual(self.call("GET", "/v1/verify-chain")[1]["events"], 0)
+        seen = []; real = push_module._call
+        def busy(*a, **k):
+            with open(ledger + ".lock", "a") as other:
+                with self.assertRaises(BlockingIOError): fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            seen.append(1); return real(*a, **k)
+        with mock.patch.object(push_module, "_call", busy): self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0)
+        self.assertEqual(len(seen), 2); none = os.path.join(self.dir, "none.db"); self.assertEqual(self.publish(none, sha, "--to", self.base)[0], 3)
+        self.assertFalse(os.path.exists(none + ".lock"))
+
+    def test_plain_push_brings_no_check_of_a_candidate(self):
+        ledger, sha = self.check(1); shutil.rmtree(os.path.join(self.dir, "evidence")); self.sends(False)
+        with self.assertRaises(urllib.error.HTTPError) as no: push(ledger, self.base, "key-acme")
+        with no.exception as e: self.assertEqual(e.code, 400); self.assertIn("verify engineering publish", json.loads(e.read())["error"])
+        self.assertEqual((self.call("GET", "/v1/verify-chain")[1]["events"], self.verdict(sha)[0]), (0, 404))
+        for odd in ("[]", "7", "{", None): self.assertEqual(self.post([{**ev("r", "action_claimed", {}, ""), "payload_json": odd}])[0] in (201, 400), True)
+        for body in ([], {"events": 7}, {"events": [7]}): self.assertEqual(self.call("POST", "/v1/events", body)[0], 400, body)
+
+    def test_the_other_commands_need_no_unix(self):
+        r = subprocess.run([sys.executable, "-c", "import sys; sys.modules['fcntl'] = None; import verify_cli; sys.exit(verify_cli.main(['--version']))"], capture_output=True, text=True)
+        self.assertEqual((r.returncode, bool(r.stdout)), (0, True), r.stderr)
 
     def test_a_sending_that_breaks_off_says_so(self):
         ledger, sha = self.check(1); self.check(1, files_unexpected=1); real = push_module._call; sent = []

@@ -8,6 +8,10 @@
 - `verify traces`: claims from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK and Temporal exports; answers that look like success and are none; claims nobody ever verified
 - `bench/effect_bench.py`: which kinds of false "done" the agent's word, its API calls, Verify once and Verify with a re-check notice, on made-up cases with known answers
 - A network error or an answer that is not JSON is `blocked` for every reader, instead of a traceback that stopped a batch. A claim whose `actor` is no text, or a line that is no claim, is a `bad_claim`; the batch goes on
+- Preconditions that one readback saw hold are not asked again, neither in the next attempt nor in a re-check. Where 0.5 said `inapplicable` because the action itself had changed them, the verdict is now about the action. When the record is absent and a precondition cannot be compared, the verdict is `not_observed`; it was `blocked`
+- An empty text in `subject_present` means that the record is absent, as the docs said
+- Zendesk: comments that cannot be read are no longer "no replies"; checks on them block
+- `verify ledger`, `verify ledger export` and `verify push` on a file that does not exist end with exit code 2 instead of making an empty ledger
 - A reader that returns fields but not `subject_present` gives `blocked`; it was `not_observed`. Without `subject_present`, `refund.amount` stays out of the ledger unless it is in scope
 - `verify check` suggests what to look at after a verdict that is not a pass
 - `--raw DIR` keeps a provider's whole answer. **The evidence hash is now that of the whole answer**, not of the fields taken from it, for every adapter and `rest`

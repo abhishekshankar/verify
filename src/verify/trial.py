@@ -14,9 +14,10 @@ OWN_WORD = {"success", "succeeded", "ok", "done", "completed", "complete", "veri
 
 
 def _weak(c):
-    """Fits nearly any record that has something in the field."""
-    if c["op"] in ("exists", "absent"): return True
-    if c["op"] == "ne": return c.get("value") is None
+    """Fits nearly any record that has something in the field, or one that has nothing there."""
+    if c["op"] in ("exists", "absent", "ne"): return True         # an empty field is not "failed" either
+    if c["op"] == "eq": return c.get("value") is None
+    if c["op"] == "in": return None in c["value"]
     return c["op"] == "matches" and all(re.search(c["value"], x) for x in ("~", "\u2603 0"))
 
 
@@ -29,9 +30,9 @@ def lint(contract):
         own = sorted(n for n in claimed(c.get("value")) if n.lower() in OWN_WORD)
         if own: out.append((True, f"{where}: compares the record with {{{own[0]}}}, the actor's own word about how it went. Write the value that is wanted"))
     always = contract.get("postconditions", [])
-    if not contract.get("any_of") and all(map(_weak, always)): out.append((True, "every postcondition only asks whether something is there, not what it holds: an empty or wrong record passes"))
+    if not contract.get("any_of") and all(map(_weak, always)): out.append((True, "no postcondition says what the record must hold, only that something is there or is not: an empty or wrong record passes"))
     for s in contract.get("any_of", []):
-        if all(map(_weak, [*always, *s["checks"]])): out.append((True, f"any_of {s['name']}: only asks whether something is there, not what it holds: an empty or wrong record passes"))
+        if all(map(_weak, [*always, *s["checks"]])): out.append((True, f"any_of {s['name']}: does not say what the record must hold, only that something is there or is not: an empty or wrong record passes"))
     optional = set(contract.get("source", {}).get("optional", []))
     for where, c in checks(contract):
         quiet = c["op"] in ("absent", "ne") if not where.startswith("forbidden") else c["op"] not in ("absent", "ne")

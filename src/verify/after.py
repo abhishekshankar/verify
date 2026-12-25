@@ -39,7 +39,7 @@ def standing(ledger, run_ids=None):
     for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
         contract, now, since, last, why, history, blocked, acks, final, state = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None
-        attribution, held_before = None, False
+        attribution, held_before = None, verdict in ("pass", "fail")   # before 0.6 the ledger did not say so, but these are only given once the preconditions held
         for type_, at, p in events.get(run_id, []):
             held_before = held_before or p.get("preconditions_held", False)
             if type_ == "verdict_final": since, final, state, attribution = at, p, p.get("end_state"), p.get("attribution")
@@ -56,7 +56,7 @@ def standing(ledger, run_ids=None):
         held = (datetime.fromisoformat(last) - datetime.fromisoformat(since)).total_seconds() if last and since else 0
         sustained = None if stable is None else now == "pass" and held >= stable
         out.append({"run_id": run_id, "contract": cid, "version": version, "subject": subject, "actor": actor, "started_at": started, "independence": independence,
-                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else level,
+                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else "L2" if level == "L4" else level,   # before 0.6 one look was called L4
                     "now": now, "holds": now == "pass", "suspended": ever and now != "pass", "reasons": why, "sustained": sustained,
                     "sustained_due": (datetime.fromisoformat(since) + timedelta(seconds=stable)).isoformat() if stable is not None and now == "pass" and not sustained else None,
                     "last_recheck_at": last, "recheck_blocked_at": blocked, "changes": [h for h in history if h["type"] != "reconfirmed"], "rechecks": len(history), "history": history,

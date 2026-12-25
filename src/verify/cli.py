@@ -158,7 +158,7 @@ def read_traces(fmt, path, map_path=None, out=None, ledger_path=None):
     for x in left: print(f"# left out {x['id']}: {x['why']}", file=sys.stderr)
     print(f"# {len(calls)} tool calls, {mapped} claims, {len(left)} left out", file=sys.stderr)
     # nothing found because nothing was looked at is not "all verified"
-    return 1 if not mapped or unknown or (ledger_path and (found or any(x["claimed"] for x in left))) else 0
+    return 1 if not mapped or unknown or any(x["claimed"] for x in left) or (ledger_path and found) else 0
 
 
 CLAIMS = {"stripe": {"actor": "support-agent", "charge_id": "ch_...", "refund_id": "re_...", "amount": 5000},
@@ -256,6 +256,8 @@ def main(argv=None):
     a = sys.argv[1:] if argv is None else argv
     if a[:1] in (["--version"], ["-V"]): print(f"verify {__version__}"); return 0
     if a[:1] == ["init"] and len(a) in (2, 3) and (a[1] in CLAIMS or a[1] in TEMPLATES): return init(*a[1:])
+    for at, old in ((2, a[:2] == ["ledger", "export"] and len(a) in (3, 4)), (1, a[:1] == ["ledger"] and len(a) == 2), (1, a[:1] == ["push"] and len(a) == 4)):
+        if old and not os.path.exists(a[at]): print(f"error: no ledger at {a[at]}", file=sys.stderr); return 2
     if a[:2] == ["ledger", "export"] and len(a) in (3, 4):
         out = open(a[3], "w") if len(a) == 4 else sys.stdout
         head = Ledger(a[2]).export(out)

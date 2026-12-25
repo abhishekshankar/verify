@@ -95,9 +95,16 @@ def checks(contract):
 
 def subject_field(contract): return contract.get("subject_present", "refund.amount")
 
+def read_subject(contract, fields):
+    """Blocked when a reader returned something, but not the field that says whether the record is there."""
+    if fields and subject_field(contract) not in fields: raise Blocked(f"{subject_field(contract)} was not read, so nobody knows whether the record is there (the contract's subject_present)")
+
 def preconditions_held(contract, fields, claim):
-    """Did this readback see every precondition hold? A field nobody read, or one that cannot be compared, does not show it."""
-    try: return all(c["path"] in fields and bool(OPS[c["op"]](fields[c["path"]], resolve(c.get("value"), claim))) for c in contract["preconditions"])
+    """Did this readback see every precondition hold? A field nobody read, or one that cannot be compared, does not show it, and
+    neither does a record that is not there: its empty fields are not "not refunded yet"."""
+    subject, own = fields.get(subject_field(contract)), subject_field(contract).split(".")[0] + "."
+    def seen(path): return path in fields and (bool(subject) or (fields[path] is not None and not (subject is False and path.startswith(own))))
+    try: return all(seen(c["path"]) and bool(OPS[c["op"]](fields[c["path"]], resolve(c.get("value"), claim))) for c in contract["preconditions"])
     except TypeError: return False
 
 def judge(contract, fields, claim, pre_held=False):
@@ -122,14 +129,14 @@ def judge(contract, fields, claim, pre_held=False):
         return out
     def result(verdict, level, reasons, **more): return {"verdict": verdict, "level": level, "reasons": reasons, **({"targets": scores} if scores else {}), **more}
     def absent(): return result("not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"])
+    read_subject(contract, fields)
     if not pre_held:
         pre = [c for c, wrong in run(contract.get("preconditions", [])) if wrong]
         if pre: return result("inapplicable", "L0", [f"precondition {c['path']}={show(c, fields.get(c['path']))}" for c in pre])
     else:
         for c in contract.get("preconditions", []):
             if "target" in c: s = scores.setdefault(c["target"], [0, 0]); s[0] += 1; s[1] += 1
-    if fields and subject_field(contract) not in fields: raise Blocked(f"{subject_field(contract)} was not read, so nobody knows whether the record is there (the contract's subject_present)")
-    if fields.get(subject_field(contract)) in (None, False): return absent()   # also when a precondition on the record could not be asked
+    if not fields.get(subject_field(contract)): return absent()   # also when a precondition on the record could not be asked
     if unclear: raise Blocked("; ".join(unclear))
     bad = [wrong for _, wrong in run(contract.get("forbidden", []), good=False) + run(contract.get("postconditions", [])) if wrong]
     more, states, open_, missed = {}, contract.get("any_of", []), [], []
@@ -394,9 +401,11 @@ def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=Fals
             r = {"verdict": "blocked", "level": "L0", "reasons": [why]}
             continue
         if raw_dir and raw: keep(raw_dir, raw)
-        fields = {k: v for k, v in fields.items() if scope is None or k in scope or k == subject_field(contract)}   # nothing the contract does not name is kept
+        given, fields = fields, {k: v for k, v in fields.items() if scope is None or k in scope or k == subject_field(contract)}   # nothing the contract does not name is kept
         ledger.event(run_id, "readback_observed", {k: "(hidden)" if (k in hidden or (scope is not None and k not in scope)) and v is not None else v for k, v in fields.items()}, evidence=raw)
-        try: r = judge(contract, fields, claim, pre_held)
+        try:
+            read_subject(contract, given)                        # before the others are left out: a reader with misspelled names has not read nothing
+            r = judge(contract, fields, claim, pre_held)
         except Blocked as e: r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
         pre_held = pre_held or (bool(contract.get("preconditions")) and preconditions_held(contract, fields, claim))   # the action itself may change them: do not ask again
         if r["verdict"] not in ("not_observed", "blocked"): break   # retry only missing evidence

@@ -64,10 +64,10 @@ def make_reader(http):
         t = t.get("ticket", {}) if st == 200 else {}
         submitter = t.get("requester_id")
         told = [x for x in c.get("comments", []) if x.get("public") and x.get("author_id") != submitter] if sc == 200 else []
-        replies = len(told)
-        raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"),
-               "ticket.public_agent_replies": replies, "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
-               **({} if c.get("next_page") or (c.get("meta") or {}).get("has_more") else {"ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told; on a later page it is not read, and a check on it blocks
+        more = sc == 200 and (c.get("next_page") or (c.get("meta") or {}).get("has_more"))
+        raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"), "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
+               **({"ticket.public_agent_replies": len(told)} if sc == 200 or st != 200 else {}),   # comments nobody could read are not "none"
+               **({} if more or (sc != 200 and st == 200) else {"ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told; on a later page it is not read, and a check on it blocks
         return raw, answer
     return reader
 

@@ -36,6 +36,7 @@ def _shape(c):
     if not isinstance(states, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"] and isinstance(s.get("checks"), list)
                                                and s["checks"] and all(isinstance(x, dict) for x in s["checks"]) for s in states):
         errs.append('any_of must list the valid end states: {"name": "refunded", "checks": [...]}, each with at least one check')
+    elif any(set(s) - {"name", "checks", "description", "notes"} for s in states): errs.append("any_of: an end state takes name and checks (and description, notes); what must not be there goes in forbidden, for all of them")
     elif len({s["name"] for s in states}) < len(states): errs.append("any_of: two end states have one name")
     if "attribution" in c and not (isinstance(a, dict) and a.get("method") in METHODS and isinstance(a.get("checks"), list) and a["checks"] and all(isinstance(x, dict) for x in a["checks"])
                               and not set(a) - {"method", "checks", "assumes"} and isinstance(a.get("assumes", ""), str)):
@@ -52,7 +53,7 @@ def validate(c):
     if not c.get("postconditions") and not c.get("any_of"): errs.append("postconditions must not be empty (or name the valid end states in any_of)")
     if c["required_level"] not in LEVELS: errs.append(f"required_level must be one of {LEVELS}")
     if not isinstance(c["max_attempts"], int) or c["max_attempts"] < 1: errs.append("max_attempts must be an int >= 1")
-    if not isinstance(c["settle_window_s"], (int, float)) or c["settle_window_s"] < 0: errs.append("settle_window_s must be >= 0")
+    if not isinstance(c["settle_window_s"], (int, float)) or not 0 <= c["settle_window_s"] <= TEN_YEARS: errs.append("settle_window_s must be >= 0, and no more than ten years")
     if "stable_for_s" in c and not (_number(c["stable_for_s"]) and 0 < c["stable_for_s"] <= TEN_YEARS): errs.append("stable_for_s must be a number of seconds above 0, at most ten years")
     if c["required_level"] == "L4" and "stable_for_s" not in c: errs.append("required_level L4 needs stable_for_s: that an effect lasts is seen only by reading again later (verify recheck)")
     scope = set(c["scope"])

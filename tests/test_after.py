@@ -384,14 +384,65 @@ class WhatTheSecondReviewFound(Base):
     def test_weak_contracts(self):
         def serious(**k): return [t for s, t in trial.lint(make(**k)) if s]
         state = lambda *checks: [{"name": "a", "checks": [{"path": "r.state", **x} for x in checks]}, {"name": "b", "checks": self.PRE}]
-        for x in ({"op": "exists"}, {"op": "ne", "value": None}, {"op": "matches", "value": ".*"}, {"op": "matches", "value": "."}):
+        for x in ({"op": "exists"}, {"op": "ne", "value": None}, {"op": "ne", "value": "failed"}, {"op": "matches", "value": ".*"}, {"op": "matches", "value": "."}, {"op": "eq", "value": None}, {"op": "in", "value": [None, "done"]}):
             self.assertTrue(serious(postconditions=[{"path": "r.state", **x}]), x); self.assertTrue(serious(postconditions=[], any_of=state(x)), x); self.assertFalse(serious(any_of=state(x)), x)
-        self.assertFalse(serious(postconditions=[{"path": "r.state", "op": "matches", "value": "^paid"}])); self.assertFalse(serious(postconditions=[], any_of=state({"op": "ne", "value": "open"})))
+        self.assertFalse(serious(postconditions=[{"path": "r.state", "op": "matches", "value": "^paid"}])); self.assertFalse(serious(postconditions=[], any_of=state({"op": "in", "value": ["open", "paid"]})))
         for e in ({"claim": CLAIM}, {"claim": CLAIM, "fields": []}, 5, {"claim": {"id": "1"}, "fields": GOOD}):
             if isinstance(e, dict):
                 with self.assertRaises(ValueError): trial.try_out(make(), e.get("claim"), e.get("fields"))
             if e != {"claim": {"id": "1"}, "fields": GOOD}:
                 with self.assertRaises(ValueError): trial.backtest(make(), [e])
+
+
+class WhatTheThirdReviewFound(Base):
+    def test_a_record_that_is_not_there_holds_no_precondition(self):
+        from verify import zendesk
+        c = make(preconditions=[{"path": "r.company", "op": "ne", "value": "999", "target": "authorised_action"}], scope=[*make()["scope"], "r.company"], max_attempts=2)
+        gone, bad = {**{k: None for k in GOOD}, "r.company": None}, {**GOOD, "r.company": "999"}
+        answers = iter([gone, bad]); self.assertEqual(run(self.led, None, CLAIM, c, lambda *_: (next(answers), "{}"))["verdict"], "inapplicable")
+        c["version"], c["max_attempts"] = "2", 1; self.world.fields = gone; r = self.go(c); self.assertEqual(r["verdict"], "not_observed"); self.world.fields = bad
+        self.assertEqual((self.again(r)["now"], self.now(r)["holds"]), ("inapplicable", False))
+        # a reader that says False and 0 about a ticket that is not there
+        t = make(id="t", preconditions=[{"path": "r.auto", "op": "eq", "value": False}, {"path": "r.count", "op": "lt", "value": 5}], forbidden=[], scope=[*make()["scope"], "r.auto"])
+        self.world.fields = {"r.found": False, "r.auto": False, "r.count": 0, "r.state": None, "r.amount": None}; r = self.go(t); self.world.fields = {**GOOD, "r.auto": True}; self.assertEqual(self.again(r)["now"], "inapplicable")
+
+    def test_ledgers_from_before(self):
+        for was, level in ((GOOD, "L4"), ({**GOOD, "r.state": "open"}, "L2")):
+            c = make(version=level, preconditions=[{"path": "r.count", "op": "eq", "value": 1}], forbidden=[]); self.world.fields = dict(was); r = self.go(c)
+            p = json.loads(self.led.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'verdict_final'", (r["run_id"],)).fetchone()[0]); self.assertTrue(p.pop("preconditions_held"))
+            self.led.db.execute("UPDATE event SET payload_json = ? WHERE run_id = ? AND type = 'verdict_final'", (json.dumps(p), r["run_id"])); self.led.db.execute("UPDATE verdict SET level_reached = ? WHERE run_id = ?", (level, r["run_id"]))
+            self.assertEqual(self.now(r)["level"], "L2")                                                       # one look never showed that it lasts
+            self.world.fields = {**was, "r.count": 2}; self.assertEqual(self.again(r)["type"], "reconfirmed", level)
+
+    def test_end_states_hold_nothing_that_is_ignored(self):
+        state = {"name": "refunded", "checks": make()["postconditions"]}
+        self.assertEqual(contract.validate(make(postconditions=[], any_of=[{**state, "notes": "x"}])), []); self.assertIn("goes in forbidden", contract.validate(make(postconditions=[], any_of=[{**state, "forbidden": make()["forbidden"]}]))[0])
+
+    def test_a_check_of_something_else_is_no_check_of_this(self):
+        found, _ = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {**MAP, "claim": {"refund_id": "/output/id", "amount": "/input/amount"}}, "langsmith")
+        other = make(id="ticket", postconditions=[{"path": "r.state", "op": "eq", "value": "paid"}])
+        self.assertEqual(self.go(other, {**found[0], "id": "a ticket that is really solved"})["verdict"], "pass"); self.assertEqual(len(traces.never_verified(self.led, found)), 1)
+
+    def test_a_reader_with_misspelled_names_has_not_read_nothing(self):
+        r = self.go(); self.world.fields = {"r_found": True, "r_state": "paid"}; self.assertEqual(self.again(r)["type"], "recheck_blocked"); self.assertEqual(self.go()["verdict"], "blocked")
+        self.assertEqual(trial.backtest(make(), [{"claim": CLAIM, "fields": self.world.fields}])["verdicts"], {"blocked": 1})
+
+    def test_a_wait_without_end(self):
+        for v in (float("inf"), float("nan"), -1, "1"): self.assertTrue(contract.validate(make(settle_window_s=v)), v)
+
+    def test_an_empty_subject(self):
+        for v in ("", 0, [], False, None): self.world.fields["r.found"] = v; self.assertEqual(self.go()["verdict"], "not_observed", v)
+
+    def test_what_cannot_be_compared_goes_before_a_fail(self):
+        self.world.fields.update({"r.state": "open", "r.count": "many"}); self.assertEqual(self.go(make(preconditions=[{"path": "r.count", "op": "gt", "value": 0}], forbidden=[]))["verdict"], "blocked")
+
+    def test_zendesk_comments(self):
+        from verify import zendesk
+        ticket, told = {"ticket": {"status": "solved", "requester_id": 1, "tags": []}}, {"public": True, "author_id": 2, "body": "refund sent"}
+        def read(st, sc, comments): return zendesk.make_reader(lambda _m, path: (sc, comments) if "comments" in path else (st, ticket if st == 200 else {}))(None, {"ticket": 5})[0]
+        self.assertEqual(read(200, 200, {"comments": [told]})["ticket.last_public_reply"], "refund sent"); self.assertIsNone(read(200, 200, {"comments": []})["ticket.last_public_reply"])
+        for more in ({"next_page": "x"}, {"meta": {"has_more": True}}): self.assertNotIn("ticket.last_public_reply", read(200, 200, {"comments": [told], **more}))
+        gone = read(200, 404, {}); self.assertNotIn("ticket.last_public_reply", gone); self.assertNotIn("ticket.public_agent_replies", gone); self.assertFalse(read(404, 404, {})["ticket.exists"])
 
 
 class AgainstTheDocs(unittest.TestCase):
@@ -685,6 +736,8 @@ class CommandLine(unittest.TestCase):
         with open(p, "w") as f: f.write("\n".join([*(json.dumps({**CLAIM, "actor": a}) for a in (None, ["x"], "")), "{", "[1]", "[" * 100_000, json.dumps(CLAIM)]))
         code, out, _ = self.cli("check-batch", self.c, p, "--ledger", self.led); self.assertEqual((code, [json.loads(x)["verdict"] for x in out.splitlines()]), (1, ["bad_claim"] * 6 + ["pass"]))
         self.assertEqual(self.cli("check", self.c, self.put("a.json", {**CLAIM, "actor": None}), "--ledger", self.led)[0], 2)
+    def test_no_ledger_is_made_by_looking_at_one(self):
+        for a in (("ledger", self.led), ("ledger", "export", self.led), ("push", self.led, "--to", "https://x.invalid")): self.assertEqual(self.cli(*a)[0], 2, a); self.assertFalse(os.path.exists(self.led))
     def test_no_tracebacks(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led); self.assertEqual(self.cli("recheck", self.led, "--days", "9" * 30)[0], 0)
         bad = os.path.join(self.d, "bad.json")
@@ -698,6 +751,7 @@ class CommandLine(unittest.TestCase):
         self.assertIn("no call of refnud", self.cli("traces", "langsmith", p, "--map", f)[2])
         # one call was done and gave no value: nobody can say it was verified
         half = [{**EXPORTS["langsmith"][0], "child_runs": [EXPORTS["langsmith"][0]["child_runs"][0], {**EXPORTS["langsmith"][0]["child_runs"][0], "id": "z", "outputs": {}}]}]
+        self.assertEqual(self.cli("traces", "langsmith", self.put("h.jsonl", half, True), "--map", self.put("m2.json", {**MAP, "claim": {"id": "/output/id"}}))[0], 1)
         p, m, out = self.put("h.jsonl", half, True), self.put("m2.json", {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}), os.path.join(self.d, "o.jsonl")
         self.cli("traces", "langsmith", p, "--map", m, "--out", out); self.assertEqual(self.cli("check-batch", self.c, out, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 1)
     def test_backtest_lint_try(self):

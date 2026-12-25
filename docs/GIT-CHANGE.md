@@ -25,7 +25,8 @@ Another product can then read the verdict from the hosted ledger with a key that
 - The **whole** ledger is sent, not only this check: every assignment and candidate in it. One ledger belongs to one tenant.
 - Then the verdict is read back from the server. It must be the same document, or the command fails.
 - It may be repeated: what the server has is not sent again. If the sending breaks off, repeat it: until then the server has only the
-  older part, and may answer with a verdict that a newer check has replaced. A ledger that is too large for one request is sent in parts. A single
+  older part, and may answer with a verdict that a newer check has replaced. The same is true after every publish that was refused:
+  the server keeps saying what it was told last. A ledger that is too large for one request is sent in parts. A single
   event above 5 MB is refused before anything is sent.
 - `verify push` sends without these checks. Do not use it for a tenant whose verdicts another product reads.
 - Exit 0: published, the verdict is on standard output. 1: not published, or the server says something else. 2: wrong use, no usable key,

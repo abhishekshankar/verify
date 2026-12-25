@@ -8,6 +8,7 @@ from pathlib import Path
 from verify import cli, gitchange, rest
 from verify.push import _call, push
 
+OLDER = "The server may still show an older verdict on this candidate."
 MAX_BODY = 5 * 1024 * 1024      # what hosted/server.py takes in one request
 
 
@@ -53,9 +54,9 @@ def publish(ledger, candidate, base, key):
     # The whole ledger goes, and the server would answer from any check in it.
     if odd := broken(ledger): raise ValueError(f"check {odd} in this ledger is not complete and unchanged; nothing was sent")
     path = urllib.parse.quote(str(Path(ledger).resolve()))      # push puts it into a URI
-    try: sent = push(path, base, key, batch(path))["pushed"]
-    except (OSError, http.client.HTTPException) as e:
-        raise ValueError(f"the sending broke off; a part may be on the server, and an older verdict may show there until you publish again ({e})")
+    size = batch(path)
+    try: sent = push(path, base, key, size)["pushed"]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as e: raise ValueError(f"the sending broke off, a part may be on the server: publish again ({e})")
     if not gitchange.same(_call(base, key, "GET", f"/v1/engineering-verdicts/{candidate}"), v): raise ValueError("the events were sent, but the server gives another verdict than this ledger")
     return v, sent
 
@@ -73,7 +74,7 @@ def main(argv=None):
     # The key goes to this host only: no redirect is followed, and no proxy sees a request that is not encrypted.
     urllib.request.install_opener(urllib.request.build_opener(rest._NoRedirect, *([urllib.request.ProxyHandler({})] if a[5].startswith("http:") else [])))
     try: v, sent = publish(a[2], a[3], a[5], key)
-    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error, http.client.HTTPException) as e: return say(f"error: not published: {e}", 1)
-    if v is None: return say("no verdict: this candidate was not checked, or its newest check broke off", 3)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, sqlite3.Error, http.client.HTTPException) as e: return say(f"error: not published: {e}\n{OLDER}", 1)
+    if v is None: return say("no verdict: this candidate was not checked, or its newest check broke off\n" + OLDER, 3)
     print(json.dumps(v, indent=1))
     return say(f"published: {sent} events sent, and the server gives the same verdict", 0)

@@ -404,12 +404,13 @@ class Engineering(unittest.TestCase):
     def test_a_sending_that_breaks_off_says_so(self):
         ledger, sha = self.check(1); self.check(1, files_unexpected=1); real = push_module._call; sent = []
         def once(base, key, method, path, body=None):
-            if method == "POST" and sent: raise OSError("network gone")
+            if method == "POST" and sent: raise gone
             if method == "POST": sent.append(1)
             return real(base, key, method, path, body)
-        with mock.patch.object(push_module, "_call", once), mock.patch.object(verify_cli, "batch", return_value=4):
-            code, out, err = self.publish(ledger, sha, "--to", self.base)
-        self.assertEqual((code, out), (1, "")); self.assertIn("publish again", err)
+        for gone in (OSError("network gone"), json.JSONDecodeError("Expecting value", "<html>", 0)):
+            with mock.patch.object(push_module, "_call", once), mock.patch.object(verify_cli, "batch", return_value=4):
+                code, out, err = self.publish(ledger, sha, "--to", self.base)
+            self.assertEqual((code, out), (1, "")); self.assertIn("publish again", err); self.assertIn(verify_cli.OLDER, err)
         self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0); self.assertEqual(self.verdict(sha)[1]["result"], "FAIL")
 
     def test_the_contract_must_be_the_authorized_one(self):

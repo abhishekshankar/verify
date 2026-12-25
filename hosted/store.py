@@ -194,12 +194,12 @@ class Store:
         except Exception:
             self.rollback(); raise
 
-    def events(self, tenant):
+    def events(self, tenant, run_id=None):
         cur = self.q("""SELECT e.seq, e.run_id, e.type, e.at, e.clock_source, p.payload_json, e.payload_sha256, e.evidence_hash,
                         e.prev_hash, e.hash, t.purged_at FROM event e
                         LEFT JOIN event_payload p ON p.tenant_id=e.tenant_id AND p.seq=e.seq
                         LEFT JOIN tombstone t ON t.tenant_id=e.tenant_id AND t.seq=e.seq
-                        WHERE e.tenant_id=? ORDER BY e.seq""", (tenant,))
+                        WHERE e.tenant_id=?""" + (" AND e.run_id=?" if run_id else "") + " ORDER BY e.seq", (tenant, run_id) if run_id else (tenant,))
         keys = ["seq", "run_id", "type", "at", "clock_source", "payload_json", "payload_sha256", "evidence_hash",
                 "prev_hash", "hash", "tombstoned_at"]
         return [dict(zip(keys, r)) for r in cur.fetchall()]
@@ -224,7 +224,7 @@ class Store:
                    (tenant, run_id)).fetchone()
         if not r: return None
         out = dict(zip(["run_id", "contract_id", "contract_version", "subject_ref", "actor", "started_at"], r))
-        out["events"] = [e for e in self.events(tenant) if e["run_id"] == run_id]
+        out["events"] = self.events(tenant, run_id)
         out["verdict"] = next(iter(self.verdicts(tenant, run_id=run_id)), None)
         return out
 

@@ -23,10 +23,10 @@ def unexamined(store, tenant, body):
     batch = _json(body)
     events = batch.get("events") if isinstance(batch, dict) else None
     events = [e for e in (events if isinstance(events, list) else []) if isinstance(e, dict)]
-    ended = {e["run_id"] for e in events if e.get("type") == "verdict_final" and isinstance(e.get("run_id"), str)}
-    here = {e.get("run_id") for e in events if e.get("type") == "action_claimed" and isinstance(e.get("run_id"), str)}
-    if ended - here: events += store.events(tenant)      # ponytail: the whole chain, but only when a plain push was cut inside a check
-    return any(e.get("type") == "action_claimed" and e.get("run_id") in ended and isinstance(claim := _json(e.get("payload_json")), dict) and "candidateSha256" in claim for e in events)
+    events = [e for e in events if e.get("run_id") and isinstance(e["run_id"], str)]        # the store refuses the others
+    ended = {e["run_id"] for e in events if e.get("type") == "verdict_final"}
+    for run_id in ended - {e["run_id"] for e in events if e.get("type") == "action_claimed"}: events += store.events(tenant, run_id)
+    return any(e.get("type") == "action_claimed" and e["run_id"] in ended and isinstance(claim := _json(e.get("payload_json")), dict) and "candidateSha256" in claim for e in events)
 
 
 def verdict(store, tenant, candidate):

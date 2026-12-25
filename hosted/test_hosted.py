@@ -443,6 +443,7 @@ class Engineering(unittest.TestCase):
         with mock.patch.dict(os.environ, {"VERIFY_HOSTED_KEY": "key-acme"}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err): code = verify_cli.main(["push", ledger, "--to", self.base])
         self.assertEqual((code, out.getvalue()), (1, "")); self.assertIn("verify engineering publish", err.getvalue())
         for odd in ("[]", "7", "{", None): self.assertIn(self.post([{**ev("r", t, {}, ""), "payload_json": odd} for t in ("action_claimed", "verdict_final")])[0], (201, 400))
+        for odd in ([], {}, 7, None, ""): self.assertEqual(self.post([{**ev("r", "action_claimed", {}, ""), "run_id": odd}, ev("r", "verdict_final", {}, "")])[0], 400, odd)
         for body in ([], {"events": 7}, {"events": [7]}): self.assertEqual(self.call("POST", "/v1/events", body)[0], 400, body)
 
     def test_plain_push_cannot_finish_what_publish_began(self):

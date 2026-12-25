@@ -11,12 +11,14 @@ The "Deploying to AWS us-east-2" section below is the original plan (RDS/ECS) an
 | File | What |
 |---|---|
 | `store.py` | Storage: `Store` (SQLite, default) and `PostgresStore`. Chain check, retention purge. |
-| `server.py` | HTTP API + admin CLI (`add-tenant`, `purge`, `serve`). |
+| `server.py` | HTTP API + admin CLI (`add-tenant`, `rotate-key`, `add-reader-key`, `revoke-reader-key`, `purge`, `serve`). |
+| `engineering.py` | The verdict of one engineering candidate, from the record. |
 | `client.py` | Alias for `verify.push`; use `verify push ledger.db --to URL` (key in `VERIFY_HOSTED_KEY`). |
 | `schema.postgres.sql` | Postgres schema, append-only triggers, role grants. |
 | `test_hosted.py` | `PYTHONPATH=src:. python3 -m unittest hosted.test_hosted -v` (from `verify/`). |
 
 ## API (all require `Authorization: Bearer <tenant key>`; keys stored only as sha256)
+A tenant key reads and writes. A reader key (below) opens `GET /v1/engineering-verdicts/...` only.
 - `POST /v1/events` `{"events":[...], "runs":[...], "verdicts":[...]}`: atomic batch. Server recomputes
   `sha256(prev_hash + canonical_json(row))`; `prev_hash` not equal to head returns **409** (with current head); a sent `hash` that
   does not match the recomputed one returns **400**. Same rule as `verify.core.Ledger`, so pushed local chains keep their hashes.
@@ -25,12 +27,33 @@ The "Deploying to AWS us-east-2" section below is the original plan (RDS/ECS) an
 - `GET /v1/export`: JSONL of events, last line `{"chain_head":...}`. Header `X-Signature: hmac-sha256=<hex>` over the exact body,
   keyed by `VERIFY_EXPORT_KEY`.
 - `GET /v1/verify-chain`: `{"ok", "head", "events", "tombstoned"}`.
+- `GET /v1/engineering-verdicts/{candidate sha256}` (64 lowercase hex): the document `verify engineering read` prints for the same
+  record (`docs/GIT-CHANGE.md`), for the newest check of that candidate. **404** `{"error": "no verdict"}` if there is none, or if the
+  newest check has not finished or not arrived completely: an older PASS does not speak for it.
+  `result` is INCONCLUSIVE and `chainIntact` false when the chain is broken, when **any** event of the tenant had its payload purged,
+  when the verdict row is not what this run's own `verdict_final` event says, when the claimed candidate does not have the requested
+  hash, or when the record names no evidence or contract hash.
+  The server **cannot** check the evidence files and the body of the contract, because it does not have them, and cannot see that the
+  newest events of a ledger were never sent. `verify engineering publish` checks the first two before it sends.
+
+## Reader keys
+For a product that reads verdicts and must not be able to write one.
+- `python -m hosted.server add-reader-key <tenant> <name> [days, default 90]` prints the key (`vr_...`) once. A tenant has one valid key
+  per name; for a change without a gap, make one with a second name.
+- `python -m hosted.server revoke-reader-key <tenant> <name>` ends it at once. Rotating the tenant's key does not end its reader keys.
+- Every route but the one above answers **403** and is in the tenant's access log like other requests (the log names the tenant, not
+  the key). An unknown, expired or revoked key gets **401**.
+- Postgres: the app role can only look these keys up. Run both commands as the owner role. An existing database gets the table from the
+  last block of `schema.postgres.sql`; run only that block (the reason is written there). Until then a `vr_` key answers 503 and
+  everything else works as before. `integrity_check` expects the table.
 
 ## Retention
 `python -m hosted.server purge <tenant> <days>` (default policy 400 days; contract range 30 to 2555) writes a tombstone and
 deletes the payload. Event rows and hashes stay. For tombstoned events, chain verification checks linkage (`prev_hash`)
 and keeps the stored hash plus `payload_sha256`; full recompute applies to events whose payload still exists. Run purge
 as the `verify_retention` DB role. The app role cannot delete anything.
+After a purge the tenant's engineering verdicts are all INCONCLUSIVE, because the whole chain can no longer be recomputed. Publish the
+ledger to a new tenant, or do not purge a tenant that is read this way.
 
 ## Env
 - `VERIFY_EXPORT_KEY`: HMAC key (required), or `VERIFY_EXPORT_KEY_FILE`, a file that holds it. The live server reads

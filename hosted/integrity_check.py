@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from .store import chain_hash, sha
 
-TABLES = ("tenant", "event", "event_payload", "tombstone", "run", "verdict", "access_log")
+TABLES = ("tenant", "event", "event_payload", "tombstone", "run", "verdict", "access_log", "reader_key")
 APPEND_ONLY = ("event", "tombstone", "run", "verdict", "access_log")
 TRIGGERS = sorted({f"{t}_{k}" for t in APPEND_ONLY for k in ("append_only", "no_truncate")} | {"event_payload_guard"})
 

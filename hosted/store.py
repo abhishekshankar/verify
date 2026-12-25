@@ -4,10 +4,11 @@ Chain rule is identical to verify.core.Ledger: hash = sha256(prev_hash + json.du
 chained per tenant starting from "". Payloads live in a separate table so retention can delete them
 (only after a tombstone row exists) while event rows, and therefore every hash, stay forever.
 """
-import hashlib, json, os, sqlite3, threading
+import hashlib, json, os, re, sqlite3, threading
 from datetime import datetime, timedelta, timezone
 from .config import secret
 
+READER = "vr_"                       # how a reader key starts; such a key is never looked up as a tenant key
 ROW_KEYS = ["run_id", "type", "at", "clock_source", "payload_json", "evidence_hash"]
 
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
@@ -20,6 +21,8 @@ SQLITE_DDL = """
 CREATE TABLE IF NOT EXISTS tenant(id TEXT PRIMARY KEY, api_key_sha256 TEXT UNIQUE NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS access_log(tenant_id TEXT NOT NULL, at TEXT NOT NULL, method TEXT NOT NULL, path TEXT NOT NULL,
   status INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS reader_key(key_sha256 TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL, created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL, revoked_at TEXT);
 CREATE TABLE IF NOT EXISTS event(tenant_id TEXT NOT NULL, seq INTEGER NOT NULL, run_id TEXT NOT NULL, type TEXT NOT NULL,
   at TEXT NOT NULL, clock_source TEXT NOT NULL, payload_sha256 TEXT NOT NULL, evidence_hash TEXT, prev_hash TEXT NOT NULL,
   hash TEXT NOT NULL, PRIMARY KEY(tenant_id, seq));
@@ -118,6 +121,33 @@ class Store:
         r = self.q("SELECT id FROM tenant WHERE api_key_sha256=?", (sha(api_key),)).fetchone()
         return r and r[0]
 
+    # -- reader keys: may read engineering verdicts and do nothing else (server.handle) --
+    def add_reader_key(self, tenant, name, key, days=90, now=None):
+        """Returns False if there is no such tenant, or it already has a valid key of that name."""
+        if not key.startswith(READER) or not re.fullmatch(r"[\w.-]{1,64}", name) or days < 1:
+            raise ValueError(f"a reader key starts with {READER}, has a name of letters, digits, '.', '_' or '-', and lasts at least one day")
+        now = now or datetime.now(timezone.utc)
+        self.begin()
+        try:
+            self.lock_tenant(tenant)
+            free = self.q("SELECT 1 FROM tenant WHERE id=?", (tenant,)).fetchone() and not any(_later(r[0]) for r in self.q(
+                "SELECT expires_at FROM reader_key WHERE tenant_id=? AND name=? AND revoked_at IS NULL", (tenant, name)))
+            if free: self.q("INSERT INTO reader_key VALUES (?,?,?,?,?,NULL)", (sha(key), tenant, name, now.isoformat(), (now + timedelta(days=days)).isoformat()))
+            self.commit()
+        except Exception: self.rollback(); raise
+        return bool(free)
+
+    def revoke_reader_key(self, tenant, name):
+        """The key stops working at once. Returns False if there was none to revoke."""
+        self.begin()
+        try: n = self.q("UPDATE reader_key SET revoked_at=? WHERE tenant_id=? AND name=? AND revoked_at IS NULL", (_now(), tenant, name)).rowcount; self.commit()
+        except Exception: self.rollback(); raise
+        return n > 0
+
+    def tenant_for_reader_key(self, key):
+        r = self.q("SELECT tenant_id, expires_at FROM reader_key WHERE key_sha256=? AND revoked_at IS NULL", (sha(key),)).fetchone()
+        return r[0] if r and _later(r[1]) else None
+
     # -- chain --
     def head(self, tenant):
         r = self.q("SELECT seq, hash FROM event WHERE tenant_id=? ORDER BY seq DESC LIMIT 1", (tenant,)).fetchone()
@@ -174,10 +204,11 @@ class Store:
                 "prev_hash", "hash", "tombstoned_at"]
         return [dict(zip(keys, r)) for r in cur.fetchall()]
 
-    def verify_chain(self, tenant):
-        """Full recompute where the payload exists; for tombstoned events, linkage only (hash kept, payload gone)."""
+    def verify_chain(self, tenant, events=None):
+        """Full recompute where the payload exists; for tombstoned events, linkage only (hash kept, payload gone).
+        `events`: what self.events(tenant) gave, for a caller that has read them already."""
         prev, n, tomb = "", 0, 0
-        for e in self.events(tenant):
+        for e in self.events(tenant) if events is None else events:
             if e["prev_hash"] != prev: return {"ok": False, "broken_at": e["seq"], "head": prev}
             if e["payload_json"] is not None:
                 if sha(e["payload_json"]) != e["payload_sha256"] or chain_hash(prev, e) != e["hash"]:
@@ -318,3 +349,4 @@ def open_store():
         Store(url.removeprefix("sqlite:///") or "hosted.db")
 
 def _now(): return datetime.now(timezone.utc).isoformat()
+def _later(at): return datetime.fromisoformat(at) > datetime.now(timezone.utc)

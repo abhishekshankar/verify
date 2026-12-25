@@ -6,19 +6,23 @@ so moving to FastAPI/Starlette later means wrapping `handle`, not rewriting it.
 Env: VERIFY_EXPORT_KEY (HMAC key for signed exports, required), VERIFY_DATABASE_URL (postgres://... or sqlite path).
 Admin:  python -m hosted.server add-tenant <id>       (prints a new API key once; only its sha256 is stored)
         python -m hosted.server rotate-key <id>       (new key printed once; old key stops working)
+        python -m hosted.server add-reader-key <id> <name> [days, default 90]   (printed once; it can only read engineering verdicts)
+        python -m hosted.server revoke-reader-key <id> <name>
         python -m hosted.server purge <id> <days>
         python -m hosted.server serve [port]
 """
 import hashlib, hmac, json, os, secrets, sys, re, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
-from .store import Conflict, Invalid, open_store
+from . import engineering
+from .store import READER, Conflict, Invalid, open_store
 from .config import secret
 
 MAX_BODY = 5 * 1024 * 1024
 # After answering a request whose body we will not use, read at most this much of it, for at most this long,
 # so the close is clean for an honest client; a slow or huge sender is simply cut off.
 DRAIN_MAX, DRAIN_SECONDS = MAX_BODY, 5
+VERDICT_PATH = re.compile(r"/v1/engineering-verdicts/([0-9a-f]{64})")
 
 def _json(status, obj): return status, {"Content-Type": "application/json"}, json.dumps(obj).encode()
 
@@ -34,18 +38,24 @@ def export(store, tenant, key):
                  "X-Chain-Head": head}, body
 
 def authenticate(store, headers):
+    """(tenant, whether this is a reader key), or None. Read again on every request, so an ended key stops at once."""
     auth = headers.get("Authorization", "")
-    return store.tenant_for_key(auth[7:]) if auth.startswith("Bearer ") and len(auth) > 7 else None
+    if not auth.startswith("Bearer ") or len(auth) <= 7: return None
+    key = auth[7:]; reader = key.startswith(READER)
+    tenant = store.tenant_for_reader_key(key) if reader else store.tenant_for_key(key)
+    return (tenant, reader) if tenant else None
 
 # Constraint violations and values the database cannot store (a NUL byte, an invalid encoding) are
 # the client's fault: 400, so a client does not retry its own bad data. Anything else is ours
 # (database down, pool exhausted): 503, and its text stays in the server log.
 _CONSTRAINT = {"IntegrityError", "UniqueViolation", "CheckViolation", "ForeignKeyViolation", "NotNullViolation", "DataError"}
 
-def handle(store, method, path, query, headers, body, export_key, tenant=None):
-    tenant = tenant or authenticate(store, headers)
-    if not tenant: return _json(401, {"error": "missing or invalid API key"})
-    res = _route(store, tenant, method, path, query, body, export_key)
+def handle(store, method, path, query, headers, body, export_key, who=None):
+    who = who or authenticate(store, headers)
+    if not who: return _json(401, {"error": "missing or invalid API key"})
+    tenant, reader = who
+    if reader and not (method == "GET" and VERDICT_PATH.fullmatch(path)): res = _json(403, {"error": "this key can only read engineering verdicts"})
+    else: res = _route(store, tenant, method, path, query, body, export_key)
     store.log_access(tenant, method, path, res[0])
     return res
 
@@ -64,6 +74,9 @@ def _route(store, tenant, method, path, query, body, export_key):
     if m := re.fullmatch(r"/v1/runs/([\w.:-]+)", path):
         r = store.run(tenant, m[1])
         return _json(200, r) if r else _json(404, {"error": "run not found"})
+    if m := VERDICT_PATH.fullmatch(path):
+        v = engineering.verdict(store, tenant, m[1])
+        return _json(200, v) if v else _json(404, {"error": "no verdict"})
     if path == "/v1/verdicts": return _json(200, {"verdicts": store.verdicts(tenant, query.get("since", [""])[0])})
     if path == "/v1/verify-chain": return _json(200, store.verify_chain(tenant))
     if path == "/v1/export": return export(store, tenant, export_key)
@@ -85,12 +98,12 @@ def make_server(store, port=0, export_key=None, host="127.0.0.1"):
                 # Negative used to mean rfile.read(-1): read to EOF, no size cap. Chunked bodies used to be ignored (201).
                 if n < 0 or "Transfer-Encoding" in self.headers: s, h, b = _json(400, {"error": "invalid request framing"})
                 elif n > MAX_BODY: s, h, b = _json(413, {"error": "body too large"})
-                elif not (tenant := authenticate(store, self.headers)):   # before reading any body
+                elif not (who := authenticate(store, self.headers)):   # before reading any body
                     s, h, b = _json(401, {"error": "missing or invalid API key"})
                 else:
                     u = urlsplit(self.path)
                     body = self.rfile.read(n); consumed = True
-                    s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, body, key, tenant)
+                    s, h, b = handle(store, method, u.path, parse_qs(u.query), self.headers, body, key, who)
             except Exception as e:   # never send internals to the client; the journal keeps them
                 print(f"verify: {method} {urlsplit(self.path).path} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                 s, h, b = _json(503, {"error": "temporarily unavailable"})
@@ -127,6 +140,13 @@ if __name__ == "__main__":
     elif cmd == "rotate-key":
         k = "vk_" + secrets.token_urlsafe(32)
         print(k if st.rotate_key(args[0], k) else f"no tenant {args[0]!r}")
+    elif cmd == "add-reader-key":
+        k = READER + secrets.token_urlsafe(32)
+        if not st.add_reader_key(args[0], args[1], k, int(args[2]) if len(args) > 2 else 90): sys.exit(f"no tenant {args[0]!r}, or it already has a valid reader key {args[1]!r}")
+        print(k)
+    elif cmd == "revoke-reader-key":
+        if not st.revoke_reader_key(args[0], args[1]): sys.exit(f"{args[0]!r} has no reader key {args[1]!r} to revoke")
+        print("revoked")
     elif cmd == "purge":
         print(st.purge(args[0], int(args[1])), "payloads tombstoned")
     else:

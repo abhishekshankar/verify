@@ -16,14 +16,14 @@ A contract says what "done" means **before** the action runs. Verify rejects a b
 | `any_of` | no | The valid end states, when there is more than one: `[{"name": "refunded", "checks": [...]}, {"name": "credited", "checks": [...]}]`. All checks of one state must hold; the verdict says which state it was. |
 | `forbidden` | no | Side effects that must not exist. Any true → `fail`. |
 | `required_level` | yes | `L1`–`L4`, the level a pass reaches. `L4` (the effect lasts) needs `stable_for_s` and is reached only by a later re-check. |
-| `stable_for_s` | with `L4` | How long the effect must hold, in seconds. |
+| `stable_for_s` | with `L4` | How long the effect must hold, in seconds, at most ten years. |
 | `attribution` | no | What ties the record to this action: see below. |
 | `pii_fields` | no | Scope fields whose values are written to the ledger and the reasons as `(hidden)`. Values in the claim are stored as they are. |
 | `settle_window_s` | yes | Seconds to wait before each readback (eventual consistency). |
 | `max_attempts` | yes | Readbacks before giving up on `not_observed` or `blocked`. |
 | `scope` | yes | Every field the reader may return. Each check's `path` must be in scope. |
 
-A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value` in braces is taken from the claim, also inside a list or an object. A check may carry a `target`, one of `extraction`, `structure`, `reproduction`, `authorised_action`, `task_completion`, `durable_effect`; `verify report` scores each target on its own.
+A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value` in braces is taken from the claim, also inside a list or an object. A check may carry a `target`, one of `extraction`, `structure`, `reproduction`, `authorised_action`, `task_completion`; `verify report` scores each target on its own. Whether the effect lasts (`durable_effect`) is scored from re-checks, so no check can claim it. Free text goes in `description` or `notes`; any other unknown field is refused, because a misspelled `pii_fields` would hide nothing.
 
 | `op` | True when |
 |---|---|
@@ -40,7 +40,7 @@ A check is `{"path": "refund.amount", "op": "eq", "value": "{amount}"}`. `value`
 3. The subject is absent → `not_observed` (retried up to `max_attempts`).
 4. A forbidden check is true, a postcondition is false, or no end state holds completely → `fail`.
 5. Otherwise → `pass`.
-A readback that can't happen raises `Blocked` → `blocked`, retried with backoff.
+A readback that can't happen raises `Blocked` → `blocked`, retried with backoff. So does a check on a field the reader did not return: "must not be there" is not shown by not looking.
 
 ## After the verdict
 A verdict is never edited. `verify recheck verify.db` reads the same records again, with the contract as it was stored, and adds an event:
@@ -48,12 +48,14 @@ A verdict is never edited. `verify recheck verify.db` reads the same records aga
 | Event | When |
 |---|---|
 | `reconfirmed` | the same answer as before |
-| `late_arrival` | something not seen before: the record, or the effect, came later |
-| `reversal` | something new happened: the earlier success stays true for its time, but does not hold now |
-| `correction` | you say that the earlier observation was wrong: `--run ID --correction "why"` |
+| `late_arrival` | the record, or the effect, came later than the first look |
+| `reversal` | it held and does not hold now: the earlier success stays true for its time |
+| `restored` | it holds again |
+| `changed` | another answer that is no success, or a success that moved to another valid end state; for `stable_for_s` the time starts again |
+| `correction` | the answer changed because the earlier observation was wrong, and you say so: `--run ID --correction "why"` |
 | `recheck_blocked` | the record could not be read; what held before still holds, unconfirmed |
 
-Preconditions are not asked again: they were about the moment of the action. The exit code is 1 when a pass no longer holds or could not be read. Run it from cron with `--days 30`, or with `--due` for contracts with `stable_for_s`: only the runs whose time has come.
+Preconditions are about the moment of the action, so they are not asked again once a readback has seen them hold. After an outage or a missing record nobody has asked them yet, so the re-check does. When two re-checks of one run overlap, the one that finishes second reads again. The exit code is 1 when a pass, first or later, no longer holds or could not be read; a run whose system cannot be read from here is reported as `not_read` and the others go on. Run it from cron with `--days 30`, or with `--due` for contracts with `stable_for_s`: only the runs whose time has come.
 
 ## What ties the record to the action
 A refund may be there because the agent made it, or because a person did. `attribution` records which; it never changes the verdict.
@@ -65,7 +67,7 @@ A refund may be there because the agent made it, or because a person did. `attri
 | `temporal` | only that it happened soon after | uses `within` |
 
 ## How independent was the check?
-`independence` is `full` unless one of these is known: the reading credential is also set as the agent's (`STRIPE_AGENT_KEY` equal to `STRIPE_VERIFY_KEY`), or the contract was first stored after the claim's `acted_at`. Store it before the action with `verify register contract.json`. A contract used for the first time on old claims is therefore `degraded`: it could have been written to fit. `acted_at` is the actor's own word, and no variable for the agent's key does not prove that the agent has another one.
+`independence` is `full` unless one of these is known: the reading credential is also set as the agent's (`STRIPE_AGENT_KEY` equal to `STRIPE_VERIFY_KEY`), or the contract was first stored after the claim's `acted_at`. An `acted_at` that nobody can place (no time zone, not a time, still to come) counts as after. Store it before the action with `verify register contract.json`. A contract used for the first time on old claims is therefore `degraded`: it could have been written to fit. `acted_at` is the actor's own word, and no variable for the agent's key does not prove that the agent has another one.
 
 ## Is the contract any good?
 - `verify lint contract.json`: can it pass without evidence? Exit 1 when it compares with the actor's own `{status}`, only asks whether something `exists`, or leans on an optional field that may silently go away.
@@ -88,6 +90,7 @@ Start one with `verify init stripe|zendesk|hubspot|intercom|shopify|salesforce|j
 - A check path not listed in `scope`
 - An unknown `op`
 - Empty `postconditions` without `any_of`; an end state without checks
+- An unknown field, in the contract or in a check; `durable_effect` as the target of a check
 - `required_level` L4 without `stable_for_s`; an `attribution` whose checks do not show it
 - `required_level` outside L1–L4
 - `max_attempts` < 1, or a negative `settle_window_s`

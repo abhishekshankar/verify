@@ -6,8 +6,8 @@
 
 And advice(): what to look at after a verdict that is not a pass.
 """
-import json, re
-from .core import Blocked, Ledger, _number, _time, checks, claim_fields, judge, read_and_judge
+import json
+from .core import Blocked, Ledger, _number, _time, checks, claim_fields, claimed, judge, read_and_judge, subject_field
 from .after import interval
 
 OWN_WORD = {"success", "succeeded", "ok", "done", "completed", "complete", "verified", "status", "result", "agent_says", "passed"}
@@ -19,8 +19,8 @@ def lint(contract):
     for where, c in checks(contract): groups.setdefault(where.split("[")[0], []).append((where, c))
     shown = groups.get("postconditions", []) + groups.get("any_of", [])
     for where, c in shown:
-        v = c.get("value")
-        if isinstance(v, str) and v[1:-1].lower() in OWN_WORD and v[:1] == "{": out.append((True, f"{where}: compares the record with {v}, the actor's own word about how it went. Write the value that is wanted"))
+        own = sorted(n for n in claimed(c.get("value")) if n.lower() in OWN_WORD)
+        if own: out.append((True, f"{where}: compares the record with {{{own[0]}}}, the actor's own word about how it went. Write the value that is wanted"))
     if all(c["op"] in ("exists", "absent") for _, c in shown): out.append((True, "every postcondition only asks whether something is there, not what it holds: an empty or wrong record passes"))
     optional = set(contract.get("source", {}).get("optional", []))
     for where, c in checks(contract):
@@ -66,12 +66,12 @@ def try_out(contract, claim, fields):
         for scenario, x in _variants(fields.get(path)):
             if x is None and fields.get(path) is None: continue
             if test(scenario, f"{path} = {x!r} instead of {fields.get(path)!r}", claim, {**fields, path: x}): noticed.add(path)
-    compared = {m for _, c in checks(contract) for m in re.findall(r"\{(\w+)\}", json.dumps(c.get("value")))}
+    compared = set().union(*(claimed(c.get("value")) for _, c in checks(contract)))
     for name in sorted(compared):
         for scenario, x in _variants(claim[name]):
             if x is not None: test("a claim that is not true", f"the claim says {name} = {x!r}, the record belongs to {claim[name]!r}", {**claim, name: x}, fields)
     # a save whose answer timed out: the record is there a moment later, and Verify only reads, so nothing is done twice
-    own = contract.get("subject_present", "refund.amount").split(".")[0] + "."
+    own = subject_field(contract).split(".")[0] + "."
     answers = iter([({p: None if p.startswith(own) else v for p, v in fields.items()}, "")])
     late = read_and_judge(Ledger(":memory:"), "try", None, claim, {**contract, "settle_window_s": 0}, lambda *_: next(answers, (fields, json.dumps(fields))))
     ok = late["verdict"] == "pass"

@@ -54,21 +54,10 @@ def reader_for(c):
     sys.exit(f"no adapter for target_system {t!r} (have: stripe, zendesk, hubspot, intercom, shopify, rest, sql)")
 
 
-CREDENTIAL = {"stripe": "STRIPE_VERIFY_KEY", "zendesk": "ZENDESK_VERIFY_TOKEN", "hubspot": "HUBSPOT_VERIFY_TOKEN", "intercom": "INTERCOM_VERIFY_TOKEN", "shopify": "SHOPIFY_VERIFY_TOKEN"}
-
-def independence(c, env=os.environ):
-    """degraded when the reading credential is also set as the agent's (STRIPE_AGENT_KEY for STRIPE_VERIFY_KEY). Only what the
-    environment shows: that no such variable is set does not prove that the agent has another credential."""
-    s = c.get("source", {})
-    own = CREDENTIAL.get(c["target_system"]) or s.get("dsn_env") or (s.get("auth") or {}).get("env", "")
-    shared = own and env.get(own) and any(k != own and k.startswith(own.split("VERIFY")[0]) and "AGENT" in k and v == env[own] for k, v in env.items())
-    return "degraded" if shared else "full"
-
-
 def check(contract_path, claim_path, ledger_path="verify.db", raw_dir=None):
     c = contract.load(contract_path)
     with open(claim_path) as f: claim = json.load(f)
-    try: r = run(Ledger(ledger_path), None, claim, c, reader_for(c), claim.get("actor", "unknown"), independence(c), raw_dir)
+    try: r = run(Ledger(ledger_path), None, claim, c, reader_for(c), claim.get("actor", "unknown"), raw_dir=raw_dir)
     except BadClaim as e: print(f"error: {e}", file=sys.stderr); return 2
     nxt = trial.advice(c, r["verdict"])
     print(json.dumps({**r, "ledger": ledger_path, **({"next": nxt} if nxt else {})}, indent=1))
@@ -83,7 +72,7 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
         for n, line in enumerate(f, 1):
             if not line.strip(): continue
             claim = json.loads(line)
-            try: r = run(led, None, claim, c, reader, claim.get("actor", "unknown"), independence(c), raw_dir)
+            try: r = run(led, None, claim, c, reader, claim.get("actor", "unknown"), raw_dir=raw_dir)
             except BadClaim as e: r = {"run_id": None, "verdict": "bad_claim", "level": "-", "reasons": [str(e)]}
             run_id, v, level, reasons = (r[k] for k in ("run_id", "verdict", "level", "reasons"))
             counts[v] = counts.get(v, 0) + 1
@@ -95,7 +84,7 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
 
 def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=None, raw_dir=None, readers=None):
     led, readers = Ledger(ledger_path), {} if readers is None else readers
-    rows = [r for r in after.standing(led) if r["verdict"] != "inapplicable"]
+    rows = [r for r in after.standing(led) if r["now"] != "inapplicable"]
     if run_ids:
         unknown = set(run_ids) - {r["run_id"] for r in rows}
         if unknown: print(f"error: no run to look at again: {', '.join(sorted(unknown))}", file=sys.stderr); return 2
@@ -109,9 +98,11 @@ def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=Non
     for r in rows:
         key = (r["contract"], r["version"])
         if key not in readers:
-            readers[key] = reader_for(json.loads(led.db.execute("SELECT body_json FROM contract WHERE id=? AND version=?", key).fetchone()[0]))
-        got = after.recheck(led, r["run_id"], readers[key], correction=correction, raw_dir=raw_dir)
-        bad += r["verdict"] == "pass" and (got["now"] != "pass" or got["type"] == "recheck_blocked")
+            try: readers[key] = reader_for(json.loads(led.db.execute("SELECT body_json FROM contract WHERE id=? AND version=?", key).fetchone()[0]))
+            except SystemExit as e: readers[key] = str(e.code)   # no key here, or a reader of somebody's own: the other runs still count
+        if isinstance(readers[key], str): got = {"type": "not_read", "was": r["now"], "now": r["now"], "reasons": [readers[key]]}
+        else: got = after.recheck(led, r["run_id"], readers[key], correction=correction, raw_dir=raw_dir)
+        bad += (r["holds"] or r["suspended"] or got["was"] == "pass") and (got["now"] != "pass" or got["type"] in ("recheck_blocked", "not_read"))
         print(json.dumps({"run_id": r["run_id"], "subject": r["subject"], "verdict": r["verdict"], **got}))
     print(f"# {len(rows)} read again, {bad} of the passes no longer hold or could not be read", file=sys.stderr)
     return 1 if bad else 0
@@ -213,10 +204,11 @@ def later(a):
     parsed = options(a[1:], valued[name], ("due",) if name == "recheck" else ()) if name in n else None
     if not parsed or len(parsed[0]) != n[name]: return None
     (first, *more), o = parsed
-    if name in ("recheck", "report", "ack") and not os.path.exists(first): print(f"error: no ledger at {first}", file=sys.stderr); return 2
+    ledger = first if name in ("recheck", "report", "ack") else o.get("ledger") if name in ("try", "traces") else None
+    if ledger and not os.path.exists(ledger): print(f"error: no ledger at {ledger}", file=sys.stderr); return 2
     if name == "recheck":
         if "days" in o and not o["days"].isdigit(): return None
-        if "correction" in o and ("run" not in o or not o["correction"].strip()): print("error: a correction is about one run and says why: --run ID --correction WHY", file=sys.stderr); return 2
+        if "correction" in o and (len(o.get("run", [])) != 1 or not o["correction"].strip()): print("error: a correction is about one run and says why: --run ID --correction WHY", file=sys.stderr); return 2
         return recheck(first, o.get("run"), int(o["days"]) if "days" in o else None, "due" in o, o.get("correction"), o.get("raw"))
     if name == "report":
         led = Ledger(first)

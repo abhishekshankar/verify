@@ -18,13 +18,13 @@ optional  fields the API leaves out when they are empty. Any other field that is
 So a contract cannot choose where a request goes, and a credential goes only to the host the operator set next to it.
 """
 import base64, http.client, json, math, os, re, threading, urllib.error, urllib.parse, urllib.request
-from .core import Blocked, checks
+from .core import Blocked
 
 ENV_NAME = re.compile(r"[A-Z0-9_]*VERIFY[A-Z0-9_]*\Z")
 HOLE = re.compile(r"\{([^{}]*)\}")
 URL = re.compile(r"(https?)://\{env:([A-Z][A-Z0-9_]*_VERIFY_)HOST\}(/[^#]*)\Z")   # scheme, system, path and query
 OWN_HEADERS = {"authorization", "proxy-authorization", "cookie", "host", "connection", "content-length", "transfer-encoding", "te", "upgrade", "expect"}
-IN_PATH, IN_QUERY = r"[^/%\\\x00-\x1f\x7f\ud800-\udfff]+", r"\w[\w.@+-]*"   # what a claim value may hold
+IN_PATH, IN_QUERY = r"[^/%\\\x00-\x1f\x7f\ud800-\udfff]+", r"\w[\w.@+-]*|\w[\w.+=-]*@[\w.-]+"   # what a claim value may hold; "=" only in a message id
 MAX_BYTES = 2_000_000
 TIMEOUT_S, DEADLINE_S = 20, 40   # one wait on the network; the whole answer
 ABSENT = object()
@@ -97,9 +97,11 @@ def problems(c):
     if not isinstance(headers, dict) or not all(isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9-]+", k) and v.isprintable() for k, v in headers.items()): errs.append("source.headers must map names to text")
     elif not all(map(_header, headers)): errs.append("source.headers must not set the host, the connection or credentials; use source.auth")
     fields = s.get("fields")
+    def real(group): return any(fields.get(p.get("path")) for p in group)
     if not isinstance(fields, dict) or not all(isinstance(p, str) and (p == "" or p.startswith("/")) for p in fields.values()): errs.append('source.fields must map scope paths to JSON Pointers ("/a/b")')
     elif set(fields) != set(c["scope"]): errs.append(f"source.fields and scope differ: {sorted(set(fields) ^ set(c['scope']))}")
-    elif not any(fields.get(p.get("path")) for w, p in checks(c) if w.startswith(("post", "any_of"))): errs.append('postconditions must check a field of the record: "" only says that there was an answer')
+    elif not real(c.get("postconditions", [])) and not (c.get("any_of") and all(real(s["checks"]) for s in c["any_of"])):
+        errs.append('postconditions, or else every end state, must check a field of the record: "" only says that there was an answer')
     optional = s.get("optional", [])
     if not isinstance(optional, list) or not all(isinstance(p, str) and p in (fields if isinstance(fields, dict) else {}) for p in optional): errs.append("source.optional must list fields that are in source.fields")
     elif isinstance(fields, dict) and not any(v and p not in optional for p, v in fields.items()): errs.append("one field with a path must not be optional: without it, any other answer looks like a record")

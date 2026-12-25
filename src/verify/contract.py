@@ -5,6 +5,9 @@ from .core import OPS, TARGETS, checks
 
 REQUIRED = ("id", "version", "owner", "target_system", "subject_ref", "postconditions",
             "required_level", "settle_window_s", "max_attempts", "scope")
+KNOWN = {*REQUIRED, "preconditions", "forbidden", "any_of", "attribution", "pii_fields", "stable_for_s", "subject_present", "source", "description", "notes"}
+CHECK_KEYS = {"path", "op", "value", "target", "description", "notes"}
+TEN_YEARS = 315360000
 LEVELS = ("L1", "L2", "L3", "L4")
 METHODS = ("causal", "contractual", "temporal")
 
@@ -27,13 +30,14 @@ def _value(op, v):
 def _shape(c):
     """What is wrong with the optional parts, before anything walks through them."""
     errs, states, a = [], c.get("any_of", []), c.get("attribution")
+    errs += [f"unknown field {k!r}: a misspelled one would be silently ignored (free text goes in description or notes)" for k in c if k not in KNOWN]
     for g in ("preconditions", "postconditions", "forbidden"):
         if not isinstance(c.get(g, []), list) or not all(isinstance(x, dict) for x in c.get(g, [])): errs.append(f"{g} must be a list of checks")
     if not isinstance(states, list) or not all(isinstance(s, dict) and isinstance(s.get("name"), str) and s["name"] and isinstance(s.get("checks"), list)
                                                and s["checks"] and all(isinstance(x, dict) for x in s["checks"]) for s in states):
         errs.append('any_of must list the valid end states: {"name": "refunded", "checks": [...]}, each with at least one check')
     elif len({s["name"] for s in states}) < len(states): errs.append("any_of: two end states have one name")
-    if a is not None and not (isinstance(a, dict) and a.get("method") in METHODS and isinstance(a.get("checks"), list) and a["checks"] and all(isinstance(x, dict) for x in a["checks"])
+    if "attribution" in c and not (isinstance(a, dict) and a.get("method") in METHODS and isinstance(a.get("checks"), list) and a["checks"] and all(isinstance(x, dict) for x in a["checks"])
                               and not set(a) - {"method", "checks", "assumes"} and isinstance(a.get("assumes", ""), str)):
         errs.append(f"attribution takes a method ({', '.join(METHODS)}), the checks that show it, and assumes (text)")
     return errs
@@ -41,15 +45,15 @@ def _shape(c):
 
 def validate(c):
     """Return a list of problems; empty means valid. Rejected at registration, never at runtime."""
-    errs = [f"missing field: {f}" for f in REQUIRED if f not in c]
+    errs = [f"missing field: {f}" for f in REQUIRED if f not in c and not (f == "postconditions" and c.get("any_of"))]
     if errs: return errs
     errs = _shape(c)
     if errs: return errs
-    if not c["postconditions"] and not c.get("any_of"): errs.append("postconditions must not be empty (or name the valid end states in any_of)")
+    if not c.get("postconditions") and not c.get("any_of"): errs.append("postconditions must not be empty (or name the valid end states in any_of)")
     if c["required_level"] not in LEVELS: errs.append(f"required_level must be one of {LEVELS}")
     if not isinstance(c["max_attempts"], int) or c["max_attempts"] < 1: errs.append("max_attempts must be an int >= 1")
     if not isinstance(c["settle_window_s"], (int, float)) or c["settle_window_s"] < 0: errs.append("settle_window_s must be >= 0")
-    if "stable_for_s" in c and not (_number(c["stable_for_s"]) and c["stable_for_s"] > 0): errs.append("stable_for_s must be a number of seconds above 0")
+    if "stable_for_s" in c and not (_number(c["stable_for_s"]) and 0 < c["stable_for_s"] <= TEN_YEARS): errs.append("stable_for_s must be a number of seconds above 0, at most ten years")
     if c["required_level"] == "L4" and "stable_for_s" not in c: errs.append("required_level L4 needs stable_for_s: that an effect lasts is seen only by reading again later (verify recheck)")
     scope = set(c["scope"])
     for where, chk in checks(c):
@@ -57,7 +61,9 @@ def validate(c):
         elif "value" not in chk and chk["op"] not in ("exists", "absent"): errs.append(f"{where}: value is missing")
         elif _value(chk["op"], chk.get("value")): errs.append(f"{where}: {_value(chk['op'], chk['value'])}")
         if chk.get("path") not in scope: errs.append(f"{where}: path {chk.get('path')!r} not in scope")
-        if "target" in chk and chk["target"] not in TARGETS: errs.append(f"{where}: target must be one of {', '.join(TARGETS)}")
+        errs += [f"{where}: unknown field {k!r}" for k in chk if k not in CHECK_KEYS]
+        if chk.get("target") == "durable_effect": errs.append(f"{where}: durable_effect is scored from re-checks, with stable_for_s: one readback cannot see that an effect lasts")
+        elif "target" in chk and chk["target"] not in TARGETS: errs.append(f"{where}: target must be one of {', '.join(TARGETS)}")
     a = c.get("attribution")
     if a and a["method"] == "causal" and not any(isinstance(x.get("value"), str) and x["value"].startswith("{") and x.get("op") == "eq" for x in a["checks"]):
         errs.append("attribution causal needs a check that the record carries the action's own mark, such as {\"path\": \"refund.request_id\", \"op\": \"eq\", \"value\": \"{request_id}\"}")

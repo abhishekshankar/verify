@@ -5,7 +5,7 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from verify import after, cli, contract, core, traces, trial
+from verify import after, cli, contract, core, rest, traces, trial
 from verify.core import Blocked, Ledger, judge, run
 
 GOOD = {"r.found": True, "r.state": "paid", "r.amount": 50, "r.count": 1}
@@ -64,7 +64,7 @@ class Recheck(Base):
         self.assertEqual(self.led.db.execute("SELECT * FROM verdict").fetchall(), before)
         self.assertTrue(self.led.verify_chain())
         self.world.fields["r.state"] = "paid"                       # and back again: not a late arrival, it had been there
-        self.assertEqual(self.again(r)["type"], "reversal")
+        self.assertEqual(self.again(r)["type"], "restored")
         self.assertFalse(self.now(r)["suspended"])
 
     def test_the_record_disappears(self):
@@ -112,6 +112,87 @@ class Recheck(Base):
         r = self.go(); after.acknowledge(self.led, r["run_id"], "Ana", "called the bank")
         self.assertEqual((self.now(r)["acks"][0]["by"], self.now(r)["now"]), ("Ana", "pass"))
         with self.assertRaises(ValueError): after.acknowledge(self.led, "nobody", "Ana")
+
+
+class WhatTheFirstReviewFound(Base):
+    def test_preconditions_nobody_asked_yet_are_asked_later(self):
+        c = make(preconditions=[{"path": "r.count", "op": "eq", "value": 1}], forbidden=[])
+        for first in (Blocked("down"), {}):
+            self.world.fields = first; r = self.go(c); self.world.fields = {**GOOD, "r.count": 7}
+            got = self.again(r); self.assertEqual((got["type"], got["now"]), ("late_arrival", "inapplicable"))
+            s = self.now(r); self.assertEqual((s["holds"], s["level"]), (False, "L0"))
+        hostile = make(version="hostile", preconditions=[{"path": "r.count", "op": "eq", "value": "{n}"}], forbidden=[]); self.world.fields = dict(GOOD)
+        r = self.go(hostile, {**CLAIM, "n": True}); self.assertEqual(r["verdict"], "blocked")
+        self.assertEqual(self.again(r)["type"], "recheck_blocked"); self.assertFalse(self.now(r)["holds"])
+
+    def test_an_older_look_never_overwrites_a_newer_one(self):
+        r = self.go(); inner = []
+        def slow(_sor, _claim):                                    # while we were reading "paid", somebody saw the reversal and wrote it down
+            got = dict(self.world.fields)
+            if not inner: inner.append(1); self.world.fields["r.state"] = "reversed"; self.again(r)
+            return got, "{}"
+        self.assertEqual(after.recheck(self.led, r["run_id"], slow)["now"], "fail")
+        self.assertTrue(self.now(r)["suspended"]); self.assertTrue(self.led.verify_chain())
+        def busy(_sor, _claim): self.again(r); return dict(GOOD), "{}"
+        self.assertEqual(after.recheck(self.led, r["run_id"], busy)["type"], "recheck_blocked")
+
+    def test_what_was_not_read_is_not_absent(self):
+        scope = [*make()["scope"], "r.reason"]
+        for c in (make(scope=scope, postconditions=[{"path": "r.reason", "op": "absent"}]), make(scope=scope, forbidden=[{"path": "r.reason", "op": "exists"}]),
+                  make(scope=scope, postconditions=[], any_of=[{"name": "a", "checks": [{"path": "r.reason", "op": "absent"}]}])):
+            r = self.go({**c, "version": str(id(c))}); self.assertEqual(r["verdict"], "blocked"); self.assertIn("r.reason was not read", r["reasons"][0])
+        self.world.fields["r.reason"] = None; self.assertEqual(self.go({**c, "version": "x"})["verdict"], "pass")
+
+    def test_kinds(self):
+        kind = after._kind
+        self.assertEqual([kind({"blocked"}, "blocked", "not_observed", False), kind({"fail"}, "fail", "not_observed", False), kind({"not_observed"}, "not_observed", "fail", False), kind({"pass", "fail"}, "fail", "pass", False),
+                          kind({"fail"}, "fail", "pass", False), kind({"pass"}, "pass", "not_observed", False), kind({"pass"}, "pass", "pass", True)], ["changed", "changed", "late_arrival", "restored", "late_arrival", "reversal", "changed"])
+
+    def test_another_end_state_starts_the_time_again(self):
+        c = make(postconditions=[], stable_for_s=60, required_level="L4", any_of=[{"name": n, "checks": [{"path": "r.state", "op": "eq", "value": n}]} for n in ("paid", "credited")])
+        r = self.go(c); self.clock.ahead(60); self.world.fields["r.state"] = "credited"
+        self.assertEqual(self.again(r)["type"], "changed"); s = self.now(r); self.assertEqual((s["end_state"], s["holds"], s["sustained"]), ("credited", True, False))
+        self.clock.ahead(60); self.again(r); self.assertEqual((self.now(r)["level"], self.now(r)["end_state"]), ("L4", "credited"))
+
+    def test_levels_follow_what_holds_now(self):
+        r = self.go(make(required_level="L3")); self.assertEqual(self.now(r)["level"], "L3")
+        self.world.fields = {}; self.again(r); self.assertEqual(self.now(r)["level"], "L1")
+
+    def test_a_correction_without_a_change_keeps_its_reason(self):
+        r = self.go(); self.assertEqual(self.again(r, correction="looked wrong to me")["type"], "reconfirmed")
+        self.assertIn("looked wrong to me", exported(self.led))
+
+    def test_python_callers_as_before(self):
+        self.assertEqual(core.evaluate({"postconditions": [{"path": "a", "op": "eq", "value": 1}], "required_level": "L2", "subject_present": "a"}, {"a": 1}, {})[0], "pass")
+        c = make(scope=["r.state"], postconditions=[{"path": "r.state", "op": "eq", "value": "paid"}], forbidden=[]); del c["subject_present"]
+        self.world.fields["refund.amount"] = 5; self.assertEqual(self.go(c)["verdict"], "pass")
+        with mock.patch.dict(os.environ, {"DB_VERIFY_DSN": "x", "DB_AGENT_DSN": "x"}): self.assertEqual(self.go(make(version="shared"))["independence"], "degraded")
+
+    def test_contracts_that_said_less_than_they_seemed(self):
+        for bad in ({"pii_field": ["r.state"]}, {"anyof": []}, {"attribution": None}, {"stable_for_s": 1e12}, {"postconditions": [{"path": "r.state", "op": "eq", "value": "paid", "traget": "structure"}]},
+                    {"postconditions": [{"path": "r.state", "op": "eq", "value": "paid", "target": "durable_effect"}]}): self.assertTrue(contract.validate(make(**bad)), bad)
+        c = make(any_of=[{"name": "a", "checks": [{"path": "r.state", "op": "eq", "value": "paid"}]}]); del c["postconditions"]; self.assertEqual(contract.validate(c), [])
+        self.assertEqual(contract.validate(make(description="why", notes=["x"])), [])
+        self.assertTrue([t for s, t in trial.lint(make(postconditions=[{"path": "r.state", "op": "in", "value": ["{status}"]}])) if s])
+        self.assertTrue(trial.try_out(make(max_attempts=2, postconditions=[*make()["postconditions"], {"path": "r.state", "op": "matches", "value": "^[a-z]{4}$"}]), CLAIM, GOOD)["ok"])
+
+    def test_a_rest_end_state_must_look_at_the_record(self):
+        c = json.load(open(os.path.join(ROOT, "contracts", "issue.done.jira.json"))); post = c.pop("postconditions")
+        real, empty = {"name": "done", "checks": post}, {"name": "handled", "checks": [{"path": "issue.exists", "op": "eq", "value": True}]}
+        self.assertEqual(contract.validate({**c, "any_of": [real]}), []); self.assertTrue(contract.validate({**c, "any_of": [real, empty]}))
+        self.assertEqual(contract.validate({**c, "postconditions": post, "any_of": [real, empty]}), [])
+
+    def test_gmail_ids_hold_an_equals_sign(self):
+        url = json.load(open(os.path.join(ROOT, "contracts", "message.sent.gmail.json")))["source"]["url"]; env = {"GMAIL_VERIFY_HOST": "gmail.googleapis.com"}
+        self.assertIn("rfc822msgid:CAHk-%3Dwg%40mail.gmail.com%20in:sent", rest.fill(url, {"message_id": "CAHk-=wg@mail.gmail.com"}, env))
+        for m in ("a=b", "a@b=c", "x@y&q=1", "a =b@c"):
+            with self.assertRaises(Blocked): rest.fill(url, {"message_id": m}, env)
+
+    def test_a_half_written_answer_is_not_kept(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch("verify.core.os.replace", side_effect=OSError("disk full")), self.assertRaises(OSError): core.keep(d, "answer")
+            self.assertFalse([n for n in os.listdir(d) if n.endswith(".json")]); core.keep(d, "answer"); core.keep(d, "answer")
+            (name,) = [n for n in os.listdir(d) if n.endswith(".json")]; self.assertEqual(open(os.path.join(d, name)).read(), "answer")
 
 
 class Lasting(Base):
@@ -223,16 +304,17 @@ class Independent(Base):
     def test_contract_written_after_the_action(self):
         r = self.go(claim={**CLAIM, "acted_at": "2025-12-31T00:00:00Z"}); self.assertEqual(r["independence"], "degraded")
         self.assertEqual(self.now(r)["contract_before_action"], False)
-        self.assertIsNone(self.now(self.go(claim={**CLAIM, "acted_at": "2026-01-02T00:00:00Z"}))["contract_before_action"])       # still to come: a claim that cannot be true
+        for at in ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00", "yesterday", 5):                  # still to come, or a time nobody can place
+            r = self.go(claim={**CLAIM, "acted_at": at}); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("degraded", False), at)
         self.clock.ahead(172800)
         r = self.go(claim={**CLAIM, "acted_at": "2026-01-02T00:00:00Z"}); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("full", True))
         r = self.go(); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("full", None))      # not said: listed as unknown
     def test_shared_credential(self):
         c = json.load(open(os.path.join(ROOT, "contracts", "refund.full.stripe.json")))
-        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "a"}), "degraded")
-        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "b"}), "full")
-        self.assertEqual(cli.independence(c, {"STRIPE_VERIFY_KEY": "a", "OTHER_AGENT_KEY": "a"}), "full")
-        self.assertEqual(cli.independence({"target_system": "rest", "source": {"auth": {"env": "GMAIL_VERIFY_TOKEN"}}}, {"GMAIL_VERIFY_TOKEN": "x", "GMAIL_AGENT_TOKEN": "x"}), "degraded")
+        self.assertEqual(core.shared_credential(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "a"}), True)
+        self.assertEqual(core.shared_credential(c, {"STRIPE_VERIFY_KEY": "a", "STRIPE_AGENT_KEY": "b"}), False)
+        self.assertEqual(core.shared_credential(c, {"STRIPE_VERIFY_KEY": "a", "OTHER_AGENT_KEY": "a"}), False)
+        self.assertEqual(core.shared_credential({"target_system": "rest", "source": {"auth": {"env": "GMAIL_VERIFY_TOKEN"}}}, {"GMAIL_VERIFY_TOKEN": "x", "GMAIL_AGENT_TOKEN": "x"}), True)
 
 
 class Kept(Base):
@@ -347,6 +429,23 @@ class Traces(unittest.TestCase):
         self.assertEqual(names({"passed": True, "total": 0}), ["nothing was checked"]); self.assertEqual(names({"total": 0, "items": []}), [])
         self.assertEqual(names({"id": 1}, input_={"verified": True}), ["own word"]); self.assertEqual(names({"id": 1}, "unfinished"), ["no end"])
         self.assertEqual(names({"error": None, "count": 3, "order": 404}), [])
+    def test_odd_exports(self):
+        from datetime import datetime as dt
+        self.assertEqual(traces._when("2025-01-01T00:00:00.123456", utc=True), "2025-01-01T00:00:00.123456Z"); self.assertEqual(traces._when("2025-01-01T00:00:00.123456789Z"), "2025-01-01T00:00:00.123456Z")
+        self.assertEqual(traces._when("2025-01-01T00:00:00+02:00", utc=True), "2025-01-01T00:00:00+02:00"); self.assertEqual(traces._when("2025-01-01T00:00:00"), "2025-01-01T00:00:00")
+        old = [{**EXPORTS["langsmith"][0]["child_runs"][0], "end_time": "2025-01-01T00:00:00.123456"}]
+        (c,), _ = traces.claims(traces.langsmith(old), {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}, "langsmith")
+        self.assertEqual(run(Ledger(":memory:"), None, c, make(), World())["independence"], "degraded")
+        self.assertEqual(traces._json("7e1234567"), "7e1234567"); self.assertEqual(traces._payloads({"payloads": [{"data": base64.b64encode(b"7e1234567").decode()}]}), "7e1234567")
+        self.assertEqual(traces._payloads([{"data": b64("x")}, {"data": b64(3)}]), ["x", 3])
+        (c, *_), _ = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {**MAP, "claim": {"acted_at": "/input/amount", "id": "/output/id"}}, "langsmith"); self.assertEqual(c["acted_at"], 5)
+        for fmt, doc in EXPORTS.items():
+            for wrong in (None, [None], "x", {}, [[]], {"runs": None}): traces.FORMATS[fmt](wrong)
+            if isinstance(doc, dict): self.assertEqual(len(traces.FORMATS[fmt]([doc, doc])), 6, fmt)                # one export a line
+        self.assertEqual(len(traces.langsmith([{"runs": EXPORTS["langsmith"]}] * 2)), 6)
+        traces.braintrust([{"span_attributes": {"type": "tool"}, "metadata": "text", "metrics": "text"}])
+        with self.assertRaises(ValueError): traces.temporal(EXPORTS["temporal"]["events"] * 2)                      # two histories in one list
+        self.assertEqual(traces.suspicious({"id": "a", "input": None, "output": {"code": "²"}, "state": "done"}), [])
     def test_a_failed_call_is_no_claim(self):
         found, left = traces.claims(traces.langsmith(EXPORTS["langsmith"]), {"tool": "refund", "claim": {"amount": "/input/amount"}}, "langsmith")
         self.assertEqual([c["amount"] for c in found], [5, 7]); self.assertEqual([x["id"] for x in left], ["b"])
@@ -358,6 +457,8 @@ class Traces(unittest.TestCase):
         self.assertEqual(traces.never_verified(led, found), found)
         run(led, None, found[0], make(), World()); self.assertEqual(traces.never_verified(led, found), [])
         self.assertEqual(len(traces.never_verified(led, [{**found[0], "trace": {**found[0]["trace"], "trace": "other"}}])), 1)
+        self.assertEqual(len(traces.never_verified(led, [{**found[0], "amount": 6}])), 1)                           # the same call, and another claim was checked
+        run(led, None, {**found[0], "trace": {"system": []}}, make(), World()); self.assertEqual(traces.never_verified(led, found), [])
 
 
 class Agents(unittest.TestCase):
@@ -399,9 +500,23 @@ class CommandLine(unittest.TestCase):
     def test_an_outage_is_reported(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led); self.world.fields = Blocked("down")
         with mock.patch("verify.core.time.sleep"): self.assertEqual(self.cli("recheck", self.led)[0], 1)
+    def test_a_pass_that_came_late_and_went_is_reported(self):
+        self.world.fields = {}
+        with mock.patch("verify.core.time.sleep"): self.cli("check", self.c, self.claim, "--ledger", self.led)
+        self.world.fields = dict(GOOD); self.assertEqual(self.cli("recheck", self.led)[0], 0)
+        self.world.fields["r.state"] = "open"
+        for _ in range(2): self.assertEqual(self.cli("recheck", self.led)[0], 1)                     # and not only the first time
+        self.assertEqual(len(after.report(Ledger(self.led))["suspended"]), 1)
+    def test_one_unreadable_system_does_not_stop_the_others(self):
+        own = self.put("own.json", make(id="own", target_system="my_erp", max_attempts=2)); self.cli("check", own, self.claim, "--ledger", self.led); self.cli("check", self.c, self.claim, "--ledger", self.led)
+        def pick(c):
+            if c["id"] == "own": sys.exit("no reader for my_erp")
+            return self.world
+        with mock.patch("verify.cli.reader_for", pick): code, out, _ = self.cli("recheck", self.led)
+        self.assertEqual((code, [json.loads(x)["type"] for x in out.splitlines()]), (1, ["not_read", "reconfirmed"]))
     def test_wrong_arguments(self):
         self.cli("check", self.c, self.claim, "--ledger", self.led)
-        for a in (("recheck", self.led + ".no"), ("recheck", self.led, "--run", "nobody"), ("recheck", self.led, "--correction", "why"), ("report", self.led + ".no"), ("ack", self.led, "nobody", "--by", "x")): self.assertEqual(self.cli(*a)[0], 2, a)
+        for a in (("recheck", self.led + ".no"), ("recheck", self.led, "--run", "nobody"), ("recheck", self.led, "--correction", "why"), ("recheck", self.led, "--run", "a", "--run", "b", "--correction", "why"), ("try", self.c, "--ledger", self.led + ".no"), ("report", self.led + ".no"), ("ack", self.led, "nobody", "--by", "x")): self.assertEqual(self.cli(*a)[0], 2, a)
         self.assertFalse(os.path.exists(self.led + ".no"))
         for a in (("recheck", self.led, "--days", "x"), ("recheck", self.led, "--hurry"), ("ack", self.led, "x"), ("try", self.c), ("traces", "nothing", self.c), ("check", self.c, self.claim, "--ledger")): self.assertNotEqual(self.cli(*a)[0], 0, a)
     def test_days_and_due(self):
@@ -422,7 +537,8 @@ class CommandLine(unittest.TestCase):
         p, m, out = self.put("t.jsonl", EXPORTS["langsmith"], True), self.put("m.json", {**MAP, "claim": {"id": "/output/id", "amount": "/input/amount"}}), os.path.join(self.d, "claims.jsonl")
         code, text, _ = self.cli("traces", "langsmith", p); self.assertEqual((code, json.loads(text)["tools"]["refund"]), (1, {"calls": 3, "errors": 1}))
         self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--out", out)[0], 0)
-        self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 1)
+        self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 2); self.assertFalse(os.path.exists(self.led))      # a mistyped path makes no new ledger
+        Ledger(self.led); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 1)
         self.world.fields["r.amount"] = 5
         self.assertEqual(self.cli("check-batch", self.c, out, "--ledger", self.led)[0], 0); self.assertEqual(self.cli("traces", "langsmith", p, "--map", m, "--ledger", self.led)[0], 0)
         self.assertEqual(self.cli("traces", "langsmith", self.put("n.json", []))[0], 1)

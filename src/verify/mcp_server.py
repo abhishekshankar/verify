@@ -46,7 +46,7 @@ def call_tool(name, args, reader_for=None):
             reader = reader_for(c)
         except SystemExit as e:              # cli.reader_for exits on missing env; report, don't die
             return {"error": str(e.code)}, True
-        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db", independence=cli.independence(c)), False
+        return check(c, args["claim"], reader, ledger=os.environ.get("VERIFY_LEDGER") or args.get("ledger") or "verify.db"), False
     raise KeyError(name)
 
 

@@ -3,8 +3,10 @@
 A verdict is never edited. A re-check reads the same record again with the same contract and adds an event to the run:
 
   reconfirmed      the same answer as before
-  late_arrival     something not seen before: the effect, or the record, came later
-  reversal         something new happened: the earlier success stays true for its time, but nobody should rely on it now
+  late_arrival     the record, or the effect, came later than the first look
+  reversal         it held and does not hold now: the earlier success stays true for its time, but nobody should rely on it
+  restored         it holds again
+  changed          another answer, and neither is a success; or a success that moved to another valid end state
   correction       a person says that the earlier observation was wrong (--correction "why")
   recheck_blocked  the record could not be read; what held before still holds, unconfirmed
 
@@ -14,7 +16,7 @@ import json, math
 from datetime import datetime, timedelta, timezone
 from .core import read_and_judge
 
-CHANGES = ("reconfirmed", "late_arrival", "reversal", "correction")
+CHANGES = ("reconfirmed", "late_arrival", "reversal", "restored", "changed", "correction")
 
 
 def interval(k, n):
@@ -36,24 +38,25 @@ def standing(ledger, run_ids=None):
                                 FROM verdict v JOIN run r ON r.run_id = v.run_id JOIN contract c ON c.id = r.contract_id AND c.version = r.contract_version ORDER BY v.final_event_seq""").fetchall()
     for run_id, verdict, level, independence, reasons, cid, version, subject, actor, started, body in rows:
         if run_ids is not None and run_id not in run_ids: continue
-        contract, now, since, last, why, history, blocked, acks, final = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}
+        contract, now, since, last, why, history, blocked, acks, final, state = json.loads(body), verdict, None, None, json.loads(reasons), [], None, [], {}, None
         for type_, at, p in events.get(run_id, []):
-            if type_ == "verdict_final": since, final = at, p
+            if type_ == "verdict_final": since, final, state = at, p, p.get("end_state")
             elif type_ == "human_ack": acks.append({"at": at, **p})
             elif type_ == "recheck_blocked": blocked = at
             else:
-                if p["now"] != now: since = at
-                now, last, why, blocked = p["now"], at, p["reasons"], None
+                if p["now"] != now or type_ == "changed": since = at      # in another end state the time starts again
+                now, last, why, blocked, state = p["now"], at, p["reasons"], None, p.get("end_state")
                 history.append({"type": type_, "at": at, "was": p["was"], "now": p["now"], **({"correction": p["correction"]} if "correction" in p else {})})
+        ever = "pass" in (verdict, *(h["now"] for h in history))    # also one that only a re-check saw
         stable = contract.get("stable_for_s")
         held = (datetime.fromisoformat(last) - datetime.fromisoformat(since)).total_seconds() if last and since else 0
         sustained = None if stable is None else now == "pass" and held >= stable
         out.append({"run_id": run_id, "contract": cid, "version": version, "subject": subject, "actor": actor, "started_at": started, "independence": independence,
-                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else level if now == "pass" == verdict else "L2" if now in ("pass", "fail") else level,
-                    "now": now, "holds": now == "pass", "suspended": verdict == "pass" != now, "reasons": why, "sustained": sustained,
+                    "verdict": verdict, "level": "L4" if sustained and contract["required_level"] == "L4" else level if now == verdict else {"pass": "L2", "fail": "L2", "not_observed": "L1"}.get(now, "L0"),
+                    "now": now, "holds": now == "pass", "suspended": ever and now != "pass", "reasons": why, "sustained": sustained,
                     "sustained_due": (datetime.fromisoformat(since) + timedelta(seconds=stable)).isoformat() if stable is not None and now == "pass" and not sustained else None,
-                    "last_recheck_at": last, "recheck_blocked_at": blocked, "changes": [h for h in history if h["type"] != "reconfirmed"], "rechecks": len(history),
-                    "end_state": final.get("end_state"), "attribution": final.get("attribution"), "contract_before_action": final.get("contract_before_action"), "targets": final.get("targets", {}), "acks": acks})
+                    "last_recheck_at": last, "recheck_blocked_at": blocked, "changes": [h for h in history if h["type"] != "reconfirmed"], "rechecks": len(history), "history": history,
+                    "end_state": state, "attribution": final.get("attribution"), "contract_before_action": final.get("contract_before_action"), "targets": final.get("targets", {}), "acks": acks})
     return out
 
 
@@ -63,26 +66,44 @@ def due(ledger, at=None):
     return [s["run_id"] for s in standing(ledger) if s["sustained_due"] and datetime.fromisoformat(s["sustained_due"]) <= at]
 
 
+def _kind(earlier, was, now, moved):
+    """What a new answer means, given every answer before it."""
+    if now == was: return "changed" if moved else "reconfirmed"
+    if now == "pass": return "restored" if "pass" in earlier else "late_arrival"
+    if was == "pass": return "reversal"
+    return "late_arrival" if was in ("not_observed", "blocked") and now != "not_observed" else "changed"
+
+
 def recheck(ledger, run_id, reader, sor_path=None, correction=None, raw_dir=None):
     """Read the record of one run again. Returns {type, was, now, reasons}. The verdict itself stays as it is."""
-    before = standing(ledger, {run_id})
-    if not before: raise ValueError(f"no verdict for run {run_id}")
-    was = before[0]["now"]
-    if was == "inapplicable": raise ValueError(f"run {run_id} was inapplicable: the action should not have run, so there is no effect to look for again")
-    body = ledger.db.execute("SELECT c.body_json FROM contract c JOIN run r ON c.id = r.contract_id AND c.version = r.contract_version WHERE r.run_id = ?", (run_id,)).fetchone()[0]
-    claim = ledger.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'action_claimed' ORDER BY seq LIMIT 1", (run_id,)).fetchone()[0]
-    r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), json.loads(body), reader, again=True, raw_dir=raw_dir)
-    now = r["verdict"]
-    if now == "blocked":
-        ledger.event(run_id, "recheck_blocked", {"was": was, "reasons": r["reasons"]})
-        return {"type": "recheck_blocked", "was": was, "now": was, "reasons": r["reasons"]}
-    earlier = {before[0]["verdict"], *(x for h in before[0]["changes"] for x in (h["was"], h["now"]))}
-    if now == was: kind = "reconfirmed"
-    elif correction: kind = "correction"
-    elif not earlier & {"pass", "fail"} or (now == "pass" and "pass" not in earlier): kind = "late_arrival"
-    else: kind = "reversal"
-    ledger.event(run_id, kind, {"was": was, "now": now, "reasons": r["reasons"], **({"correction": correction} if kind == "correction" else {})})
-    return {"type": kind, "was": was, "now": now, "reasons": r["reasons"]}
+    stored = ledger.db.execute("SELECT c.body_json FROM contract c JOIN run r ON c.id = r.contract_id AND c.version = r.contract_version WHERE r.run_id = ?", (run_id,)).fetchone()
+    for _ in range(3):
+        before = standing(ledger, {run_id})
+        if not before: raise ValueError(f"no verdict for run {run_id}")
+        was, history = before[0]["now"], before[0]["history"]
+        if was == "inapplicable": raise ValueError(f"run {run_id} was inapplicable: the action should not have run, so there is no effect to look for again")
+        earlier = {before[0]["verdict"], *(x for h in history for x in (h["was"], h["now"]))}
+        claim = ledger.db.execute("SELECT payload_json FROM event WHERE run_id = ? AND type = 'action_claimed' ORDER BY seq LIMIT 1", (run_id,)).fetchone()[0]
+        # pass and fail are only said once the preconditions held; after an outage or a missing record nobody has asked them yet
+        r = read_and_judge(ledger, run_id, sor_path, json.loads(claim), json.loads(stored[0]), reader, again=True, pre_held=bool(earlier & {"pass", "fail"}), raw_dir=raw_dir)
+        now = r["verdict"]
+        if now == "blocked": kind, event = "recheck_blocked", {"was": was, "reasons": r["reasons"]}
+        else:
+            kind = _kind(earlier, was, now, now == "pass" and r.get("end_state") != before[0]["end_state"])
+            if correction and kind != "reconfirmed": kind = "correction"
+            event = {"was": was, "now": now, "reasons": r["reasons"], **({"end_state": r["end_state"]} if "end_state" in r else {}), **({"correction": correction} if correction else {})}
+        own = ledger._begin_writer()                             # nobody else writes from here on
+        try:
+            if len(standing(ledger, {run_id})[0]["history"]) == len(history):
+                ledger._append(run_id, kind, event); ledger._commit(own)
+                return {"type": kind, "was": was, "now": was if now == "blocked" else now, "reasons": r["reasons"]}
+            ledger._commit(own)                                  # somebody else looked meanwhile, perhaps later than we did: look again
+        except BaseException:
+            if own: ledger._rollback()
+            raise
+    reasons = ["other re-checks of this run kept coming in between"]
+    ledger.event(run_id, "recheck_blocked", {"was": was, "reasons": reasons})
+    return {"type": "recheck_blocked", "was": was, "now": was, "reasons": reasons}
 
 
 def acknowledge(ledger, run_id, by, note=""):
@@ -97,7 +118,7 @@ def report(ledger):
     claimed = ledger.db.execute("SELECT COUNT(*) FROM run").fetchone()[0]
     def share(k, n): return {"right": k, "of": n, "range_95": interval(k, n)}
     passed, kept = [r for r in rows if r["verdict"] == "pass"], [r for r in rows if r["holds"]]
-    timed = [r for r in rows if r["sustained"] is not None and r["verdict"] == "pass"]
+    timed = [r for r in rows if r["sustained"] is not None and (r["holds"] or r["suspended"])]
     targets = {}
     for r in rows:
         for name, (k, n) in r["targets"].items():

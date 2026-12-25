@@ -8,6 +8,7 @@ verify traces langsmith runs.json --map map.json --out claims.jsonl    # one cla
 verify check-batch contracts/refund.full.stripe.json claims.jsonl --ledger verify.db
 verify traces langsmith runs.json --map map.json --ledger verify.db    # claims nobody ever verified; exit 1 if there are any
 ```
+A verified claim counts only when it names the same call and says the same.
 
 `map.json` says where a tool's call holds the fields of the claim, as JSON Pointers into `/input` and `/output`:
 ```json
@@ -17,11 +18,11 @@ A list of these maps several tools. A call that reported an error, or lacks a fi
 
 | Format | What to export | Calls taken |
 |---|---|---|
-| `langsmith` | runs as JSON, a list or `{"runs": [...]}`, also nested `child_runs` | `run_type` is `tool` |
+| `langsmith` | runs as JSON, a list or `{"runs": [...]}`, also nested `child_runs`. A time without a zone is taken as UTC, as LangSmith's own SDK does | `run_type` is `tool` |
 | `braintrust` | project logs or experiment rows as JSON | `span_attributes.type` is `tool` |
 | `openinference` | OTLP JSON, or spans from Phoenix's REST API | span kind `TOOL` |
 | `openai-agents` | the spans the SDK's trace processor exports | `span_data.type` is `function` |
-| `temporal` | a workflow's history as JSON; JSON payloads only | activities |
+| `temporal` | one workflow's history as JSON per file or per line; JSON payloads only | activities |
 
 One JSON document, or one object per line. The formats follow each project's documentation or source. They were tested on examples made from it and, for Temporal, on one of its own sample files; not on a customer's export. Braintrust's field names could be confirmed only in part. Try your export without `--map` first: it lists the tools it found.
 

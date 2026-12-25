@@ -83,7 +83,7 @@ def resolve(v, claim):
     if isinstance(v, dict): return {k: resolve(x, claim) for k, x in v.items()}
     return v
 
-TARGETS = ("extraction", "structure", "reproduction", "authorised_action", "task_completion", "durable_effect")
+TARGETS = ("extraction", "structure", "reproduction", "authorised_action", "task_completion")   # and durable_effect, which only re-checks can score
 
 def checks(contract):
     """Every check of a contract, with the name of its place."""
@@ -93,17 +93,21 @@ def checks(contract):
         for j, c in enumerate(state["checks"]): yield f"any_of[{i}].checks[{j}]", c
     for i, c in enumerate(contract.get("attribution", {}).get("checks", [])): yield f"attribution.checks[{i}]", c
 
-def judge(contract, fields, claim, again=False):
+def subject_field(contract): return contract.get("subject_present", "refund.amount")
+
+def judge(contract, fields, claim, pre_held=False):
     """Everything one readback says: verdict, level, reasons and, when the contract asks for them, the end state that was
-    reached, the attribution and a score per target. again: a later re-check. The preconditions were about the moment of the
-    action, so they are not asked again. Unknown fails closed."""
+    reached, the attribution and a score per target. pre_held: an earlier readback saw the preconditions hold. They are about
+    the moment of the action, so they are not asked again. Unknown fails closed."""
     hidden, unclear, scores = set(contract.get("pii_fields", [])), [], {}
     def show(c, v): return "(hidden)" if c["path"] in hidden else repr(v)
     def run(group, good=True, score=True):
         """[(check, what is wrong with it)] for each check that could be made. good: the answer that is wanted."""
         out = []
         for c in group:
-            got, want = fields.get(c["path"]), resolve(c.get("value"), claim)
+            if c["path"] not in fields:                          # "must not be there" is not shown by not looking
+                unclear.append(f"{c['path']} was not read"); continue
+            got, want = fields[c["path"]], resolve(c.get("value"), claim)
             try: ok = bool(OPS[c["op"]](got, want)) == good
             except TypeError:
                 ok = False; unclear.append(f"{c['path']} = {show(c, got)} cannot be compared ({c['op']}) with {show(c, want)}")
@@ -112,14 +116,13 @@ def judge(contract, fields, claim, again=False):
                 s = scores.setdefault(c["target"], [0, 0]); s[0] += ok; s[1] += 1
         return out
     def result(verdict, level, reasons, **more): return {"verdict": verdict, "level": level, "reasons": reasons, **({"targets": scores} if scores else {}), **more}
-    absent = result("not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"])
-    if not fields: return absent                                 # no record at all: a precondition on it says nothing either
-    if not again:
+    def absent(): return result("not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"])
+    if not fields: return absent()                               # no record at all: a precondition on it says nothing either
+    if not pre_held:
         pre = [c for c, wrong in run(contract.get("preconditions", [])) if wrong]
         if pre: return result("inapplicable", "L0", [f"precondition {c['path']}={show(c, fields.get(c['path']))}" for c in pre])
-        if unclear: raise Blocked("; ".join(unclear))
-    if fields.get(contract.get("subject_present", "refund.amount")) in (None, False):   # subject record absent
-        return absent
+    if fields.get(subject_field(contract)) in (None, False): return absent()
+    if unclear: raise Blocked("; ".join(unclear))
     bad = [wrong for _, wrong in run(contract.get("forbidden", []), good=False) + run(contract.get("postconditions", [])) if wrong]
     more, states, open_, missed = {}, contract.get("any_of", []), [], []
     for state in states:                                         # the valid end states: one of them must hold completely
@@ -306,15 +309,16 @@ def verify_export(lines, erased=None):
     return head is not None and head == prev, n, head
 
 # ---------------- Verify ----------------
+def claimed(v):
+    """The claim fields a check's value takes, also inside a list or an object."""
+    if isinstance(v, str): return {v[1:-1]} if v.startswith("{") and v.endswith("}") else set()
+    return set().union(*map(claimed, v.values() if isinstance(v, dict) else v)) if isinstance(v, (list, dict)) else set()
+
 def claim_fields(contract):
     """Claim keys the contract needs: {placeholders} in subject_ref and in check values."""
     import string
     need = {f for _, f, _, _ in string.Formatter().parse(contract["subject_ref"]) if f}
-    def find(v):
-        if isinstance(v, str) and v.startswith("{") and v.endswith("}"): need.add(v[1:-1])
-        elif isinstance(v, (list, dict)):
-            for x in v.values() if isinstance(v, dict) else v: find(x)
-    for _, c in checks(contract): find(c.get("value"))
+    for _, c in checks(contract): need |= claimed(c.get("value"))
     if contract.get("target_system") not in ("rest", "sql"): return need
     source = contract["source"]                                # rest: {name} in the url; sql: :name in the query
     need |= set(re.findall(r"\{(\w+)\}", source.get("url", ""))) | set(re.findall(r"(?<![:\w]):([A-Za-z_]\w*)", source.get("query", "")))
@@ -335,21 +339,32 @@ def register(ledger, contract):
     return stored[2]
 
 def _before_action(registered_at, claim):
-    """Was the contract there before the action? By the claim's own acted_at: None when it says nothing, or a time still to come."""
-    try: acted = _time(claim.get("acted_at"))
-    except TypeError: return None
-    if not isinstance(acted, datetime) or not acted.tzinfo or acted > datetime.fromisoformat(now()): return None
-    return datetime.fromisoformat(registered_at) <= acted
+    """Was the contract there before the action? None when the claim does not say when it acted. A time nobody can read, one
+    without a zone or one still to come does not show it."""
+    if claim.get("acted_at") is None: return None
+    try: acted = _time(claim["acted_at"])
+    except TypeError: return False
+    return isinstance(acted, datetime) and acted.tzinfo is not None and datetime.fromisoformat(registered_at) <= acted <= datetime.fromisoformat(now())
+
+READ_KEYS = {"stripe": "STRIPE_VERIFY_KEY", "zendesk": "ZENDESK_VERIFY_TOKEN", "hubspot": "HUBSPOT_VERIFY_TOKEN", "intercom": "INTERCOM_VERIFY_TOKEN", "shopify": "SHOPIFY_VERIFY_TOKEN"}
+
+def shared_credential(contract, env=os.environ):
+    """Is the reading credential also set as the agent's (STRIPE_AGENT_KEY for STRIPE_VERIFY_KEY)? Only what the environment
+    shows: that no such variable is set does not prove that the agent has another credential."""
+    s = contract.get("source") if isinstance(contract.get("source"), dict) else {}   # a contract of somebody's own may say anything there
+    own = READ_KEYS.get(contract.get("target_system")) or s.get("dsn_env") or (s.get("auth") or {}).get("env")
+    return bool(own and env.get(own)) and any(k != own and k.startswith(own.split("VERIFY")[0]) and "AGENT" in k and v == env[own] for k, v in env.items())
 
 def keep(folder, raw):
     """Keep a provider's whole answer, named by its hash, which the ledger holds. It can hold personal data."""
     os.makedirs(folder, mode=0o700, exist_ok=True)
     path = os.path.join(folder, hashlib.sha256(raw.encode()).hexdigest() + ".json")
-    try: fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError: return
-    with os.fdopen(fd, "w", encoding="utf-8") as f: f.write(raw)
+    if os.path.exists(path): return
+    part = f"{path}.{uuid.uuid4().hex}.part"                     # the name with the hash only ever holds the whole answer
+    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as f: f.write(raw)
+    os.replace(part, path)
 
-def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=False, raw_dir=None):
+def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=False, pre_held=False, raw_dir=None):
     """Read the record back, up to max_attempts times, and judge it. Every attempt is an event."""
     r, wait = {"verdict": "not_observed", "level": "L1", "reasons": []}, 0 if again else contract["settle_window_s"]
     hidden = set(contract.get("pii_fields", []))
@@ -365,9 +380,9 @@ def read_and_judge(ledger, run_id, sor_path, claim, contract, reader, again=Fals
             r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
             continue
         if raw_dir and raw: keep(raw_dir, raw)
-        fields = {k: v for k, v in fields.items() if k in contract.get("scope", fields)}   # nothing the contract does not name is kept
+        fields = {k: v for k, v in fields.items() if k == subject_field(contract) or k in contract.get("scope", fields)}   # nothing the contract does not name is kept
         ledger.event(run_id, "readback_observed", {k: "(hidden)" if k in hidden and v is not None else v for k, v in fields.items()}, evidence=raw)
-        try: r = judge(contract, fields, claim, again)
+        try: r = judge(contract, fields, claim, pre_held)
         except Blocked as e: r = {"verdict": "blocked", "level": "L0", "reasons": [str(e)]}
         if r["verdict"] not in ("not_observed", "blocked"): break   # retry only missing evidence
     return r
@@ -407,7 +422,7 @@ def run(ledger, sor_path, claim, contract, reader, actor="support-agent", indepe
         else: _undo_savepoint(ledger.db, "verify_start")
         raise
     r = read_and_judge(ledger, run_id, sor_path, claim, contract, reader, raw_dir=raw_dir)
-    if pinned is False: independence = "degraded"               # whoever writes the contract after the action can write it to fit
+    if pinned is False or shared_credential(contract): independence = "degraded"   # whoever writes the contract after the action can write it to fit
     said = {k: r[k] for k in ("end_state", "attribution", "targets") if k in r}
     if pinned is not None: said["contract_before_action"] = pinned
     # verdict_final event and verdict row commit in ONE transaction: no event without a verdict row or vice versa.

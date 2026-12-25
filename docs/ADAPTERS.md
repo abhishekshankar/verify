@@ -60,6 +60,7 @@ if not result["ok"]:
 ```
 
 Rules for a reader:
+- Return every field you looked at, `null` when it is empty. A check on a field you leave out is `blocked`.
 - Use a credential the acting agent does not hold; otherwise record `independence="degraded"`.
 - Fields outside the contract's `scope` are dropped.
 - Raise `Blocked` for anything that stops a readback. Never guess a value; a missing field fails closed.

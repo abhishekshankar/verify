@@ -1,13 +1,17 @@
 # Changelog
 ## 0.6.0 (unreleased)
-- `verify recheck`: reads the records of earlier runs again and adds `reconfirmed`, `late_arrival`, `reversal`, `correction` or `recheck_blocked` to the ledger. A verdict is never edited; `verify report` shows what holds now. In code: `verify.recheck`, `verify.standing`, `verify.report`
+- `verify recheck`: reads the records of earlier runs again and adds `reconfirmed`, `late_arrival`, `reversal`, `restored`, `changed`, `correction` or `recheck_blocked` to the ledger. A verdict is never edited; `verify report` shows what holds now. In code: `verify.recheck`, `verify.standing`, `verify.report`
 - L4 (the effect lasts) needs `stable_for_s` and is reached only by a re-check that long after. **Contracts with `required_level: "L4"` and without `stable_for_s` are now refused**, and one readback no longer reports L4
 - Contracts: several valid end states (`any_of`); `attribution` (causal, contractual, temporal); a `target` per check; `pii_fields`, kept out of the ledger; ops `absent`, `in`, `matches`, `within`
-- `independence` is worked out instead of assumed: `degraded` when the agent's credential is the same one, or when the contract was first stored after the claim's `acted_at`. `verify register` stores a contract before the action
+- `independence` is worked out instead of assumed: `degraded` when the agent's credential is the same one, or when the contract was first stored after the claim's `acted_at`, or the claim gives a time nobody can place. This now also holds for `verify.check` in Python. `verify register` stores a contract before the action
 - `verify lint`, `verify try` and `verify backtest` test a contract: can it pass without evidence, what goes wrong without it noticing, what would it have said about past cases
 - `verify traces`: claims from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK and Temporal exports; answers that look like success and are none; claims nobody ever verified
 - `verify check` suggests what to look at after a verdict that is not a pass
 - `--raw DIR` keeps a provider's whole answer. **The evidence hash is now that of the whole answer**, not of the fields taken from it, for every adapter and `rest`
+- **A check on a field the reader did not return is now `blocked`.** Before, "must not exist" passed on a field nobody had read
+- **Unknown fields in a contract are now refused**: a misspelled one was silently ignored. Free text goes in `description` or `notes`
+- `rest`: every end state, or else the postconditions, must check a field of the record
+- Zendesk: `ticket.last_public_reply` is not returned when the ticket has more than one page of comments, so a check on it blocks
 - Fields a reader returns outside the contract's scope are no longer written to the ledger
 - No record at all is `not_observed`, also when a precondition reads that record; it was `inapplicable`
 - Stripe refund contract 1.1.0: the refund must be on the claimed charge

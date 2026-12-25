@@ -67,7 +67,7 @@ def make_reader(http):
         replies = len(told)
         raw = {"ticket.exists": st == 200, "ticket.status": t.get("status"),
                "ticket.public_agent_replies": replies, "ticket.auto_closed_tag": "auto_closed_no_reply" in t.get("tags", []),
-               "ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None}   # what the customer was told
+               **({} if c.get("next_page") or (c.get("meta") or {}).get("has_more") else {"ticket.last_public_reply": (told[-1].get("plain_body") or told[-1].get("body")) if told else None})}   # what the customer was told; on a later page it is not read, and a check on it blocks
         return raw, answer
     return reader
 

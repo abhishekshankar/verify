@@ -100,7 +100,7 @@ def check_batch(contract_path, claims_path, ledger_path="verify.db", reader=None
 
 
 def recheck(ledger_path, run_ids=None, days=None, only_due=False, correction=None, raw_dir=None, readers=None):
-    led, readers = Ledger(ledger_path), {} if readers is None else readers
+    led, readers = whole(Ledger(ledger_path)), {} if readers is None else readers
     rows = [r for r in after.standing(led) if r["now"] != "inapplicable"]
     if run_ids:
         unknown = set(run_ids) - {r["run_id"] for r in rows}
@@ -290,7 +290,7 @@ def main(argv=None):
 def whole(led):
     """A page or an index of the file that says something else than the rest can hide a run from a list."""
     said = led.db.execute("PRAGMA integrity_check(1)").fetchone()[0]
-    if said != "ok": raise sqlite3.DatabaseError(f"malformed: {said}")
+    if said != "ok": raise sqlite3.DatabaseError(f"malformed: {said.splitlines()[-1]}")   # the line before it only names the database
     return led
 
 

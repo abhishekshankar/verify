@@ -318,7 +318,7 @@ class Ledger:
             contract, sha = json.loads(body), hashlib.sha256(body.encode()).hexdigest()
             if body_hash != sha or not all(held(contract[k], v) for k, v in zip(("owner", "id", "version"), named)): return False
             if run_id not in final and run_id not in listed:   # cut off halfway: claimed, and never looked at
-                return len(run_id) == 8 or subject == _subject(contract, json.loads(claims[run_id]))   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
+                return run_id in claims and (len(run_id) == 8 or subject == _subject(contract, json.loads(claims[run_id])))   # 0.5 (ids of 8 signs) wrote it from the claim as Python held it, not as the event does
             verdict, level, independence, reasons, seq = listed[run_id]
             said, row = final[run_id], {"subject": subject, "verdict": verdict, "reasons": json.loads(reasons), "seq": seq, "contract_sha256": sha, "contract_registered_at": registered}
             return all(row[k] == said[k] for k in row if k in said) and all(held(said[k], v) for k, v in (("level", level), ("independence", independence), ("actor", actor)) if k in said)

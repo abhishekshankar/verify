@@ -39,7 +39,8 @@
 - `verify traces`: calls in a list within a list are read; they were left out without a word
 - MCP server: a line that is JSON but no object, nested too deep or not UTF-8 gets an error, and so does a `contract_path` that is no file; each ended the server or made it wait for ever. It reads UTF-8 whatever the system is set to
 - A claim nested more than 200 levels deep is refused
-- `verify ledger` and `verify report` refuse a file that SQLite itself finds damaged: a wrong index could hide a run from the report
+- `verify ledger`, `verify report` and `verify recheck` refuse a file that SQLite itself finds damaged: a wrong index could hide a run from them
+- Zendesk: a token with a line end or another unprintable character inside is refused before anything is sent; the error text of Python's HTTP client held it
 - `verify push` does not follow a redirect, which gave the key to the other host, and refuses an address with a user name, a password or a query in it
 - Contracts that 0.5.0 took and this version refuses: an `id` or `target_system` that is no text, `true` as `version` or `owner`, `scope`, `preconditions` or `forbidden` that is an object and no list
 - Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet

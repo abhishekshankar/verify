@@ -50,7 +50,7 @@ def _standing(ledger, run_ids):
         # What the events say counts, for they are chained; the table next to them is only for listing
         first = next((p for t, _, p in events.get(run_id, []) if t == "verdict_final"), {})
         started = next((at for t, at, _ in events.get(run_id, []) if t == "action_claimed"), None)
-        verdict, level, independence, actor, reasons = (first.get(k, v) for k, v in (("verdict", verdict), ("level", level), ("independence", independence), ("actor", actor), ("reasons", [])))
+        verdict, level, independence, actor, subject, reasons = (first.get(k, v) for k, v in (("verdict", verdict), ("level", level), ("independence", independence), ("actor", actor), ("subject", subject), ("reasons", [])))
         contract, now, since, last, why, history, blocked, acks, final, state = stored_contract(body), verdict, None, None, reasons, [], None, [], {}, None
         attribution, held_before, lasted, wrong = None, verdict in ("pass", "fail"), False, False
         if not held_before and "level" not in first and contract.get("preconditions"): held_before = _held_then(ledger, run_id, contract)

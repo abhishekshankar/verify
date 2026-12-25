@@ -667,6 +667,7 @@ class WhatTheSeventhReviewFound(Base):
     def test_every_table_is_compared(self):
         cut = "run_id NOT IN (SELECT run_id FROM verdict)"
         for sql in (f"DELETE FROM run WHERE {cut}", f"UPDATE run SET subject_ref = 'pay:9' WHERE {cut}", "UPDATE run SET actor = 'somebody'", "INSERT INTO run SELECT 'made-up', contract_id, contract_version, subject_ref, actor, started_at FROM run LIMIT 1",
+                    "INSERT INTO run SELECT 'deadbeef', contract_id, contract_version, subject_ref, actor, started_at FROM run LIMIT 1",
                     "UPDATE contract SET registered_at = '2001-01-01T00:00:00+00:00'", "UPDATE contract SET owner = 'somebody'", "UPDATE contract SET body_hash = 'x'", "UPDATE contract SET body_json = '{'",
                     "UPDATE verdict SET final_event_seq = 1", "UPDATE verdict SET reasons_json = 'no JSON'", "DELETE FROM verdict"):
             led = self.ledger(); before = after.report(led); led.db.execute(sql); led.db.commit(); self.assertFalse(led.verify_chain(), sql); self.assertTrue(led.chained())
@@ -675,6 +676,9 @@ class WhatTheSeventhReviewFound(Base):
         # a verdict for the claim whose check was cut off
         led = self.ledger(); led.db.execute(f"INSERT INTO verdict SELECT (SELECT run_id FROM run WHERE {cut}), verdict, level_reached, independence, reasons_json, final_event_seq FROM verdict LIMIT 1"); led.db.commit()
         self.assertFalse(led.verify_chain())
+        # what it was about comes from the event
+        led = self.ledger(); led.db.execute("UPDATE run SET subject_ref = 'pay:999'"); led.db.commit()
+        self.assertEqual([s["subject"] for s in after.standing(led)], ["pay:1", "pay:2"])
         # when it was claimed comes from the event too
         led = self.ledger(); led.db.execute("UPDATE run SET started_at = '2001-01-01T00:00:00+00:00'"); led.db.commit()
         self.assertTrue(all(s["started_at"] > "2026" for s in after.standing(led)))
@@ -819,7 +823,7 @@ class WhatTheEighthReviewFound(Base):
         out = io.StringIO(); mcp_server.serve(io.StringIO("\n".join(("5", "[]", '"x"', "null", "[" * 100000, "{", '{"id": 1, "method": "ping"}')) + "\n"), out)
         said = [json.loads(x) for x in out.getvalue().splitlines()]; self.assertEqual([x.get("error", {}).get("code") for x in said], [-32600] * 4 + [-32700] * 2 + [None]); self.assertEqual(said[-1]["result"], {})
         for tool in ("verify_validate", "verify_check"):
-            for path in (0, 1, None, ["x"], "/dev/stdin", "/dev/fd/0", os.path.dirname(__file__), "no such file", "\0"): self.assertIn("must be the path of a file", mcp_server.call_tool(tool, {"contract_path": path, "claim": CLAIM})[0]["error"], path)
+            for path in (0, 1, None, ["x"], *(p for p in ("/dev/stdin", "/dev/fd/0") if not os.path.isfile(p)), os.path.dirname(__file__), "no such file", "\0"): self.assertIn("must be the path of a file", mcp_server.call_tool(tool, {"contract_path": path, "claim": CLAIM})[0]["error"], path)
         with tempfile.TemporaryDirectory() as d:
             p = os.path.join(d, "c.json")
             with open(p, "w", encoding="utf-8-sig") as f: json.dump(make(target_system="stripe", scope=[*GOOD, "r.payee"], forbidden=[{"path": "r.payee", "op": "eq", "value": "{employee}"}]), f)
@@ -1256,8 +1260,8 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((code, seen), (2, ["/v1/verify-chain"])); self.assertIn("302", err)
     def test_a_zendesk_token_that_was_pasted_badly(self):
         from verify import zendesk
-        for token, said in (("top\nsecret", "no token has"), (" top-secret\n", None)):
-            with mock.patch.dict(os.environ, ZENDESK_SUBDOMAIN="x", ZENDESK_AGENT_OAUTH=token, ZENDESK_VERIFY_TOKEN=""), mock.patch("verify.zendesk.zd_http") as made, mock.patch("verify.zendesk.run", side_effect=SystemExit("ran")), mock.patch("os.makedirs"):
+        for token, own, said in (("top\nsecret", "", "no token has"), ("fine", "top\nsecret", "no token has"), (" top-secret\n", "", None)):
+            with mock.patch.dict(os.environ, ZENDESK_SUBDOMAIN="x", ZENDESK_AGENT_OAUTH=token, ZENDESK_VERIFY_TOKEN=own), mock.patch("verify.zendesk.zd_http") as made, mock.patch("verify.zendesk.run", side_effect=SystemExit("ran")), mock.patch("os.makedirs"):
                 with self.assertRaises(SystemExit) as e: zendesk.main()
             if said: self.assertIn(said, str(e.exception)); self.assertNotIn("secret", str(e.exception)); made.assert_not_called()
             else: made.assert_called_once_with("x", "Bearer top-secret")
@@ -1274,11 +1278,14 @@ class CommandLine(unittest.TestCase):
             one = os.path.join(self.d, f"damaged{i}.db")   # a name of its own: a lock on the one before it would be the reason
             with open(one, "wb") as f: f.write(damaged)
             for a in (("ledger", one), ("report", one)): code, _, err = self.cli(*a); self.assertEqual(code, 2, a); self.assertNotIn("locked", err); self.assertNotIn("pa\ufffd", err)
+        from verify import cli
+        led = mock.Mock(**{"db.execute.return_value.fetchone.return_value": ("*** in database main ***\nTree 4 page 29: Offset 14 out of range",)})   # one line for the user
+        with self.assertRaisesRegex(sqlite3.DatabaseError, "^malformed: Tree 4 page 29: Offset 14 out of range$"): cli.whole(led)
         # an index that leaves a run out: the report reads by it, and the comparison does not
         con = sqlite3.connect(other); size, page = con.execute("PRAGMA page_size").fetchone()[0], con.execute("SELECT rootpage FROM sqlite_master WHERE name = 'sqlite_autoindex_verdict_1'").fetchone()[0]
         rid = con.execute("SELECT run_id FROM verdict").fetchone()[0].encode(); con.close(); at = whole.index(rid, (page - 1) * size, page * size); one = os.path.join(self.d, "index.db")
         with open(one, "wb") as f: f.write(whole[:at + 15] + (b"1" if whole[at + 15:at + 16] == b"0" else b"0") + whole[at + 16:])
-        for a in (("ledger", one), ("report", one)): code, _, err = self.cli(*a); self.assertEqual(code, 2, a); self.assertIn("malformed", err)
+        for a in (("ledger", one), ("report", one), ("recheck", one)): code, _, err = self.cli(*a); self.assertEqual(code, 2, a); self.assertIn("malformed", err); self.assertEqual(len(err.splitlines()), 1, err)
         for why in ("database is locked", "database disk image is malformed", "attempt to write a readonly database", "table run has no column named x", "table run has 7 columns but 6 values were supplied", "unsupported file format", "Could not decode to UTF-8 column 'verdict'"):
             with mock.patch("verify.cli.command", side_effect=sqlite3.DatabaseError(why)), contextlib.redirect_stderr(io.StringIO()) as err: self.assertEqual(cli.main([]), 2)
             self.assertIn(why, err.getvalue())

@@ -117,11 +117,10 @@ def judge(contract, fields, claim, pre_held=False):
         return out
     def result(verdict, level, reasons, **more): return {"verdict": verdict, "level": level, "reasons": reasons, **({"targets": scores} if scores else {}), **more}
     def absent(): return result("not_observed", "L1", [f"{contract['subject_ref'].format(**claim)} not found in system of record"])
-    if not fields: return absent()                               # no record at all: a precondition on it says nothing either
     if not pre_held:
         pre = [c for c, wrong in run(contract.get("preconditions", [])) if wrong]
         if pre: return result("inapplicable", "L0", [f"precondition {c['path']}={show(c, fields.get(c['path']))}" for c in pre])
-    if fields.get(subject_field(contract)) in (None, False): return absent()
+    if fields.get(subject_field(contract)) in (None, False): return absent()   # also when a precondition on the record could not be asked
     if unclear: raise Blocked("; ".join(unclear))
     bad = [wrong for _, wrong in run(contract.get("forbidden", []), good=False) + run(contract.get("postconditions", [])) if wrong]
     more, states, open_, missed = {}, contract.get("any_of", []), [], []

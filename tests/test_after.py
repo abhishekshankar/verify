@@ -75,7 +75,7 @@ class Recheck(Base):
         self.world.fields = {}
         r = self.go(); self.assertEqual(r["verdict"], "not_observed")
         self.world.fields = dict(GOOD)
-        self.assertEqual(self.again(r)["type"], "late_arrival")
+        self.assertEqual(self.again(r)["type"], "late_arrival"); self.assertEqual(self.now(r)["level"], "L2")
         s = self.now(r); self.assertEqual((s["verdict"], s["holds"], s["suspended"]), ("not_observed", True, False))
         self.assertEqual(after.report(self.led)["came_late"], 1)
 
@@ -171,6 +171,7 @@ class WhatTheFirstReviewFound(Base):
     def test_contracts_that_said_less_than_they_seemed(self):
         for bad in ({"pii_field": ["r.state"]}, {"anyof": []}, {"attribution": None}, {"stable_for_s": 1e12}, {"postconditions": [{"path": "r.state", "op": "eq", "value": "paid", "traget": "structure"}]},
                     {"postconditions": [{"path": "r.state", "op": "eq", "value": "paid", "target": "durable_effect"}]}): self.assertTrue(contract.validate(make(**bad)), bad)
+        self.assertIn("scored from re-checks", contract.validate(make(**bad))[0])
         c = make(any_of=[{"name": "a", "checks": [{"path": "r.state", "op": "eq", "value": "paid"}]}]); del c["postconditions"]; self.assertEqual(contract.validate(c), [])
         self.assertEqual(contract.validate(make(description="why", notes=["x"])), [])
         self.assertTrue([t for s, t in trial.lint(make(postconditions=[{"path": "r.state", "op": "in", "value": ["{status}"]}])) if s])
@@ -304,7 +305,7 @@ class Independent(Base):
     def test_contract_written_after_the_action(self):
         r = self.go(claim={**CLAIM, "acted_at": "2025-12-31T00:00:00Z"}); self.assertEqual(r["independence"], "degraded")
         self.assertEqual(self.now(r)["contract_before_action"], False)
-        for at in ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00", "yesterday", 5):                  # still to come, or a time nobody can place
+        for at in ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00", "2025-01-01T00:00:00.123456789Z", "yesterday", 5):                  # still to come, or a time nobody can place
             r = self.go(claim={**CLAIM, "acted_at": at}); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("degraded", False), at)
         self.clock.ahead(172800)
         r = self.go(claim={**CLAIM, "acted_at": "2026-01-02T00:00:00Z"}); self.assertEqual((r["independence"], self.now(r)["contract_before_action"]), ("full", True))
@@ -507,6 +508,11 @@ class CommandLine(unittest.TestCase):
         self.world.fields["r.state"] = "open"
         for _ in range(2): self.assertEqual(self.cli("recheck", self.led)[0], 1)                     # and not only the first time
         self.assertEqual(len(after.report(Ledger(self.led))["suspended"]), 1)
+    def test_one_correction_is_about_one_run(self):
+        for _ in range(2): self.cli("check", self.c, self.claim, "--ledger", self.led)
+        a, b = [r["run_id"] for r in after.standing(Ledger(self.led))]
+        self.assertEqual(self.cli("recheck", self.led, "--run", a, "--run", b, "--correction", "why")[0], 2)
+        self.assertEqual(self.cli("recheck", self.led, "--run", a, "--correction", "why")[0], 0)
     def test_one_unreadable_system_does_not_stop_the_others(self):
         own = self.put("own.json", make(id="own", target_system="my_erp", max_attempts=2)); self.cli("check", own, self.claim, "--ledger", self.led); self.cli("check", self.c, self.claim, "--ledger", self.led)
         def pick(c):

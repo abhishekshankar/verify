@@ -80,6 +80,18 @@ verify report verify.db --rows runs.jsonl   # one flat row per run, for a wareho
 ```
 Test the contract itself: `verify lint`, `verify try` and `verify backtest` (`docs/CONTRACTS.md`). Check what an agent did before you had Verify, from LangSmith, Braintrust, OpenInference (Phoenix), OpenAI Agents SDK or Temporal exports: `docs/TRACES.md`.
 
+## What it notices, and what it does not
+`PYTHONPATH=src python3 bench/effect_bench.py` lets an agent work in a made-up company and always say "done". The answers are known: 23 kinds of "done" that are not, and 6 that are.
+
+| Who judges | "Not done" noticed, of 23 | Really done and recognised, of 6 |
+|---|---|---|
+| The agent's word | 0 | 6 |
+| Its last API call gave no error | 3 | 6 |
+| Verify, once | 17 | 3 (the others not yet: a slow bank, an outage, a late record) |
+| Verify, with a later `recheck` | 20 | 6 |
+
+The three it misses: an agent that did the wrong amount and says so itself (take the claim from the request, not from the agent), twice, and a customer who was told something untrue (no shipped contract reads the text). This counts kinds of mistakes chosen by us in local imitations of Stripe, Zendesk and HubSpot. It says nothing about how often they happen, and it is no accuracy figure.
+
 ## Hosted ledger (optional)
 `hosted/` is an append-only, multi-tenant ledger API (SQLite or Postgres). Push a local ledger to it with
 `VERIFY_HOSTED_KEY=... verify push verify.db --to https://ledger.example.com`. Re-checks are pushed as events; its list of verdicts still shows each verdict as it was given, so use `verify report` for what holds now. The legacy AWS provisioning in `hosted/deploy/` is disabled for normal applies during the migration to the existing EC2 replacement; see that directory's README before any infrastructure work.
@@ -99,4 +111,4 @@ Python API: `verify.check(contract, claim, reader)`; see `docs/ADAPTERS.md`. Con
 `src/verify/core.py` holds evaluation, the ledger and the verify loop; `contract.py` loads and validates contracts (`contracts/*.json`); `after.py` holds re-checks and reports, `trial.py` tests contracts, `traces.py` reads other tools' exports. The adapters are `stripe.py`, `zendesk.py`, `hubspot.py` (deals), `intercom.py` (conversations), `shopify.py` (refunds, Admin GraphQL) (the last three offline-tested, live run pending) and `local.py`. `rest.py` and `sql.py` read any other system as the contract describes it (tested on local servers; no live Salesforce, Jira, Google, incident.io or Rootly run yet).
 
 ## Status
-v0.6.0, on [PyPI](https://pypi.org/project/verify-outcomes/), pre-production. Not yet a stable API. MIT licence.
+On [PyPI](https://pypi.org/project/verify-outcomes/), pre-production; `CHANGELOG.md` says which version is released. Not yet a stable API. MIT licence.

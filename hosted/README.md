@@ -34,7 +34,7 @@ A tenant key reads and writes. A reader key (below) opens `GET /v1/engineering-v
   when the verdict row is not what this run's own `verdict_final` event says, when the claimed candidate does not have the requested
   hash, or when the record names no evidence or contract hash.
   The server **cannot** check the evidence files and the body of the contract, because it does not have them, and cannot see that the
-  newest events of a ledger were never sent. `verify engineering publish` checks the first two, for every candidate in the ledger,
+  newest events of a ledger were never sent. `verify engineering publish` checks the first two, for every finished check in the ledger,
   before it sends. `verify push` does not: feed a tenant whose verdicts are read with reader keys with `publish` only.
 
 ## Reader keys

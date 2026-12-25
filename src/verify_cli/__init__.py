@@ -27,20 +27,35 @@ def batch(uri_path, most=500):
     return most
 
 
+def broken(ledger):
+    """The first finished check of a candidate that is not what gitchange.read calls whole, also one that a newer check replaced: a
+    server that has only a part of the ledger answers from it. The hash chain itself is checked by gitchange.read."""
+    with contextlib.closing(sqlite3.connect(f"{Path(ledger).resolve().as_uri()}?mode=ro", uri=True)) as db:
+        rows = db.execute("SELECT e.run_id, e.payload_json, k.body_json, k.body_hash, f.seq, f.payload_json, v.final_event_seq, v.verdict, v.reasons_json FROM event e "
+                          "LEFT JOIN run r ON r.run_id=e.run_id LEFT JOIN contract k ON k.id=r.contract_id AND k.version=r.contract_version "
+                          "LEFT JOIN event f ON f.run_id=e.run_id AND f.type='verdict_final' LEFT JOIN verdict v ON v.run_id=e.run_id "
+                          "WHERE e.type='action_claimed' ORDER BY e.seq").fetchall()
+        proofs = db.execute("SELECT run_id, evidence_hash FROM event WHERE type='readback_observed'").fetchall()
+    kept = lambda h: (f := Path(ledger).resolve().parent / "evidence" / f"{h}.json").is_file() and gitchange.sha256(f.read_bytes()) == h
+    for run, claim, body, body_hash, seq, final, points_to, v, reasons in rows:
+        claim = json.loads(claim)
+        if "candidateSha256" not in claim or seq is points_to is None: continue      # not a check of a candidate, or one that broke off
+        proof = [h for r, h in proofs if r == run]
+        if not (seq == points_to and body is not None and json.loads(final) == {"verdict": v, "reasons": json.loads(reasons)} and
+                gitchange.sha256(body.encode()) == body_hash == claim.get("contractSha256") and all(map(kept, proof)) and (proof or v == "blocked")): return run
+
+
 def publish(ledger, candidate, base, key):
-    """Send the ledger, if every verdict in it is whole, and read this candidate's back. Returns (verdict or None, events sent)."""
+    """Send the ledger, if every finished check in it is whole, and read this candidate's back. Returns (verdict or None, events sent)."""
     v = gitchange.read(ledger, candidate)      # here the evidence files and the contract are checked; the server does not have them
     if v is None: return None, 0
     if not v["chainIntact"]: raise ValueError("the record or its evidence is not complete and unchanged; nothing was sent")
-    # The whole ledger goes, and the server would answer for every candidate in it: so each of them has to be whole.
-    # ponytail: reads the chain once for each candidate; one pass if a ledger ever holds hundreds.
-    with contextlib.closing(sqlite3.connect(f"{Path(ledger).resolve().as_uri()}?mode=ro", uri=True)) as db:
-        others = {json.loads(p).get("candidateSha256") for p, in db.execute("SELECT payload_json FROM event WHERE type='action_claimed'")} - {candidate, None}
-    for other in sorted(others):
-        if (w := gitchange.read(ledger, other)) and not w["chainIntact"]:
-            raise ValueError(f"another candidate in this ledger ({other}) is not complete and unchanged; nothing was sent")
+    # The whole ledger goes, and the server would answer from any check in it.
+    if odd := broken(ledger): raise ValueError(f"check {odd} in this ledger is not complete and unchanged; nothing was sent")
     path = urllib.parse.quote(str(Path(ledger).resolve()))      # push puts it into a URI
-    sent = push(path, base, key, batch(path))["pushed"]
+    try: sent = push(path, base, key, batch(path))["pushed"]
+    except (OSError, http.client.HTTPException) as e:
+        raise ValueError(f"the sending broke off; a part may be on the server, and an older verdict may show there until you publish again ({e})")
     if not gitchange.same(_call(base, key, "GET", f"/v1/engineering-verdicts/{candidate}"), v): raise ValueError("the events were sent, but the server gives another verdict than this ledger")
     return v, sent
 

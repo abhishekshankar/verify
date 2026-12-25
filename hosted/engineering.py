@@ -1,7 +1,7 @@
 """The verdict of one engineering candidate from the hosted record: the rules of verify.gitchange.read, as far as a server can check them.
 
 Not on the server, so not checked by it: the evidence files (only that the record names their hashes) and the body of the contract
-(only that the claim names its hash). `verify engineering publish` checks both, where they are and for every candidate, before it
+(only that the claim names its hash). `verify engineering publish` checks both, where they are and for every finished check, before it
 sends anything. `verify push` does not: a tenant whose verdicts are read with reader keys is fed with `publish` only.
 A record that lost its newest events, or that never got them, looks like a shorter record: that cannot be seen here either."""
 import json, re

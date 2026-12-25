@@ -9,6 +9,7 @@ import verify_cli
 from verify import contract, gitchange
 from verify.core import Blocked, Ledger, verify
 from verify.push import push
+push_module = sys.modules["verify.push"]
 
 KEY = "test-export-key"
 PG = os.environ.get("VERIFY_TEST_PG_DSN")
@@ -381,12 +382,35 @@ class Engineering(unittest.TestCase):
             code, out, err = self.publish(*a, key=key); self.assertEqual((code, out), (2, ""), a); self.assertNotIn("acme", err)
         unsent()
 
-    def test_publish_sends_nothing_when_another_candidate_is_not_whole(self):
-        ledger, other = self.check(2); (proof,) = os.listdir(os.path.join(self.dir, "evidence")); ledger, sha = self.check(1)
-        with open(os.path.join(self.dir, "evidence", proof), "a") as f: f.write(" ")
-        self.assertEqual((gitchange.read(ledger, other)["chainIntact"], gitchange.read(ledger, sha)["result"]), (False, "PASS"))
-        code, out, err = self.publish(ledger, sha, "--to", self.base); self.assertEqual((code, out), (1, "")); self.assertIn(other, err)
-        self.assertEqual(self.call("GET", "/v1/verify-chain")[1]["events"], 0)
+    def test_publish_sends_nothing_when_any_finished_check_is_not_whole(self):
+        def refused(ledger, sha, run):
+            code, out, err = self.publish(ledger, sha, "--to", self.base); self.assertEqual((code, out), (1, "")); self.assertIn(run, err)
+            self.assertEqual(self.call("GET", "/v1/verify-chain")[1]["events"], 0)
+        ledger, old = self.check(2); bad = gitchange.read(ledger, old)["runId"]; (proof,) = os.listdir(os.path.join(self.dir, "evidence"))
+        ledger, sha = self.check(1); at = os.path.join(self.dir, "evidence", proof); kept = open(at).read()
+        with open(at, "a") as f: f.write(" ")                                                   # another candidate's evidence
+        self.assertEqual((gitchange.read(ledger, old)["chainIntact"], gitchange.read(ledger, sha)["result"]), (False, "PASS")); refused(ledger, sha, bad)
+        self.check(2, files_unexpected=1)                                                       # a newer check of it does not make the older one whole
+        self.assertTrue(gitchange.read(ledger, old)["chainIntact"]); refused(ledger, sha, bad); refused(ledger, old, bad)
+        with open(at, "w") as f: f.write(kept)
+        def change(sql, *a):
+            with contextlib.closing(sqlite3.connect(ledger)) as db, db: db.execute(sql, a)
+        with contextlib.closing(sqlite3.connect(ledger)) as db: right, = db.execute("SELECT final_event_seq FROM verdict WHERE run_id=?", (bad,)).fetchone()
+        for wrong in (right - 1, 10_000):                                                       # no hash covers this column
+            change("UPDATE verdict SET final_event_seq=? WHERE run_id=?", wrong, bad); refused(ledger, sha, bad)
+        change("UPDATE verdict SET final_event_seq=? WHERE run_id=?", right, bad)
+        self.check(3, broken_off=True); self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0)      # one that broke off says nothing
+
+    def test_a_sending_that_breaks_off_says_so(self):
+        ledger, sha = self.check(1); self.check(1, files_unexpected=1); real = push_module._call; sent = []
+        def once(base, key, method, path, body=None):
+            if method == "POST" and sent: raise OSError("network gone")
+            if method == "POST": sent.append(1)
+            return real(base, key, method, path, body)
+        with mock.patch.object(push_module, "_call", once), mock.patch.object(verify_cli, "batch", return_value=4):
+            code, out, err = self.publish(ledger, sha, "--to", self.base)
+        self.assertEqual((code, out), (1, "")); self.assertIn("publish again", err)
+        self.assertEqual(self.publish(ledger, sha, "--to", self.base)[0], 0); self.assertEqual(self.verdict(sha)[1]["result"], "FAIL")
 
     def test_the_contract_must_be_the_authorized_one(self):
         ledger, sha = self.check(1)

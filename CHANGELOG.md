@@ -45,6 +45,7 @@
 - Contracts that 0.5.0 took and this version refuses: an `id` or `target_system` that is no text, `true` as `version` or `owner`, `scope`, `preconditions` or `forbidden` that is an object and no list
 - Contracts and `verify init` for Gmail (sent), incident.io and Rootly. No live run against them yet
 - `git.change` contract 2 (it was never in a release as 1): `required_level` is `L3`, because one look cannot see that an effect lasts. A package with a copy of contract 1 is refused; its new copy gives another package hash, which must be authorized again. When the documents, the package or the authorization are not right, the verdict is `blocked` and names them; it was `inapplicable`. Both are INCONCLUSIVE
+- **Update a hosted ledger before its clients**: a server from before 0.6 stores the checks of code changes made by 0.6, but answers INCONCLUSIVE for them. A 0.6 server reads records of both
 - `verify push` shows the reason the server gives for refusing
 - `verify engineering`: checks one code change against what was authorized: exact commits, only the allowed files, the project's tests and own examples in closed containers. See `docs/GIT-CHANGE.md`
 - `verify engineering publish`: sends a ledger whose verdict on one candidate is whole to the hosted ledger, and reads the verdict back. The `verify` command now starts in the new package `verify_cli`; `python -m verify` is unchanged and does not have `publish`

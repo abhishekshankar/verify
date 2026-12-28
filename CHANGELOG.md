@@ -1,5 +1,5 @@
 # Changelog
-## 0.6.0 (unreleased)
+## 0.6.0 (2026-12-27)
 - `verify recheck`: reads the records of earlier runs again and adds `reconfirmed`, `late_arrival`, `reversal`, `restored`, `changed`, `correction` or `recheck_blocked` to the ledger. A verdict is never edited; `verify report` shows what holds now. In code: `verify.recheck`, `verify.standing`, `verify.report`
 - L4 (the effect lasts) needs `stable_for_s` and is reached only by a re-check that long after. **Contracts with `required_level: "L4"` and without `stable_for_s` are now refused**, and one readback no longer reports L4
 - Contracts: several valid end states (`any_of`); `attribution` (causal, contractual, temporal); a `target` per check; `pii_fields`, kept out of the ledger; ops `absent`, `in`, `matches`, `within`

@@ -1,6 +1,6 @@
 # Checking one code change
 
-`target_system: git-change` checks one commit against what was authorized. Status: used first for one proof; not in a release yet.
+`target_system: git-change` checks one commit against what was authorized. Status: used first for one proof; released with 0.6.0.
 
 ```
 verify engineering hash  <package>

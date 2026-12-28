@@ -1,24 +1,55 @@
 name: CI
 on:
-  push:
-    branches: [main]
+  # Pull requests: only the jobs the changed files need, nothing for drafts. main: everything, at most every 6 hours, only after new commits.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "17 */6 * * *"
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: verify-ci-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  changes:
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      code: ${{ steps.f.outputs.code }}
+      hosted: ${{ steps.f.outputs.hosted }}
+      infra: ${{ steps.f.outputs.infra }}
+      any: ${{ steps.f.outputs.any }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 0, persist-credentials: false}
+      - id: f
+        env: {BASE: "${{ github.event.pull_request.base.sha }}", EVENT: "${{ github.event_name }}"}
+        run: |
+          say() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          if [ "$EVENT" = schedule ] && [ -z "$(git log -1 --since='6 hours 30 minutes ago' --format=%h)" ]; then exit 0; fi
+          say any true
+          if [ "$EVENT" != pull_request ]; then say code true; say hosted true; say infra true; exit 0; fi
+          git diff --name-only "$BASE...HEAD" > files; cat files
+          has() { grep -qE "$1" files; }
+          if has '^(src|tests|contracts|examples|bench|hosted|pyproject\.toml|\.github/workflows)'; then say code true; fi
+          if has '^(src|hosted|tests/test_general_readers|\.github/workflows)'; then say hosted true; fi
+          if has '^(hosted/deploy|\.github/workflows)'; then say infra true; fi
   secrets:
+    needs: changes
+    if: needs.changes.outputs.any == 'true'
     # Public-repo safe: GitHub-hosted, read-only, no secrets in scope.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with: {fetch-depth: 0, persist-credentials: false}
       - uses: gitleaks/gitleaks-action@v2
         env: {GITHUB_TOKEN: "${{ github.token }}"}
   hosted-postgres:
+    needs: changes
+    if: needs.changes.outputs.hosted == 'true'
     # GitHub-hosted with a throwaway Postgres; no secrets, safe for a public repo.
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -44,8 +75,11 @@ jobs:
         run: PYTHONPATH=src python tests/test_general_readers.py -v
         env: {VERIFY_TEST_PG_DSN: "host=localhost port=5432 user=postgres password=ci dbname=postgres"}
   langgraph-example:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     # Real framework path, no keys: the example must run through a compiled LangGraph graph.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -55,13 +89,19 @@ jobs:
       - run: PYTHONPATH=src python examples/langgraph_node.py | tee out.txt && grep -q "running compiled graph" out.txt
         env: {REQUIRE_LANGGRAPH: "1"}
   docker-smoke:
+    needs: changes
+    if: needs.changes.outputs.hosted == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - run: sh hosted/scripts/docker-smoke.sh
   terraform:
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     defaults: {run: {working-directory: hosted/deploy}}
     steps:
       - uses: actions/checkout@v4
@@ -74,6 +114,8 @@ jobs:
       - run: terraform init -backend=false -input=false
       - run: terraform validate
   test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     # The shared AWS runner was retired. This job is offline and needs no secrets.
     runs-on: ubuntu-latest
     timeout-minutes: 10

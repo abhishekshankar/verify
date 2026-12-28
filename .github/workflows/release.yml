@@ -8,6 +8,7 @@ jobs:
   pypi:
     # GitHub-hosted on purpose: publishing needs no AWS runner and gets an OIDC token (no PyPI secret stored).
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: pypi
     permissions:
       id-token: write
